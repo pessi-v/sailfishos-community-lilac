@@ -42,9 +42,30 @@ If you already unlocked the phone, check with `fastboot getvar unlocked` (answer
 
 The port uses the phone's own stock `vendor`, `bluetooth` and modem partitions at every boot, and this package does not
 touch them. They must come from Sony stock Android 9, **build 47.2.A.11.234** (G8441, any region). Check in Settings > About phone > Build number.
-If the phone is on another build, download that firmware with XperiFirm and flash it with
-[newflasher](https://github.com/munjeni/newflasher) (follow its instructions; use the stock flash only, never wipe or flash the
-TA or persist partitions). Other builds are untested.
+If the phone already runs this build, go to step 3. Other builds are untested.
+
+Otherwise the firmware is flashed with [newflasher](https://github.com/munjeni/newflasher):
+
+1. Get the 47.2.A.11.234 firmware for G8441, either with XperiFirm (a folder of `.sin` files) or as an `.ftf` file.
+   An `.ftf` is an ordinary zip archive: unzip it. newflasher cannot read the `.ftf` itself.
+2. Make a new, empty folder and put the `newflasher` program in it, plus **only these 13 files** from the firmware:
+   `system.sin`, `vendor.sin`, `oem.sin`, `kernel.sin`, `fotakernel.sin`, `modem.sin`, `adspso.sin`, `bluetooth.sin`,
+   `amss_fs_1.sin`, `amss_fs_2.sin`, `amss_fsg.sin`, `cache.sin`, `userdata.sin`.
+   (A file name may carry a suffix such as `system_X-FLASH-ALL-….sin`; that is the same image.)
+   newflasher flashes every `.sin` and `.ta` file it finds in its folder, so leave everything else out:
+   no `.ta` files (they overwrite the TA partition), no `persist` or `elabel`, no `boot` or `partition` folders, no `.xml` files.
+3. Power the phone off, wait 15 seconds, hold **Volume Down** and plug in the USB cable. A **green LED** means flash mode.
+4. Run `newflasher` in that folder (on Linux it may need `sudo`). These messages are normal and are not errors:
+   - `cannot open /dev/bus/usb/… for writing` (Linux: other USB devices on the computer are skipped);
+   - `update.xml not exist in current folder!` (no `update.xml` is needed; user data is erased).
+
+   newflasher then asks for the reboot mode at the end (`p` powers off) and offers an optional trim area (TA) backup
+   (`y` saves a copy to the computer, `n` skips it). Each image is erased and flashed; `system` takes a few minutes.
+5. If newflasher stops with a timeout, unplug the cable, enter flash mode again (step 3 of this list) and rerun it:
+   one flash-mode session cannot be used twice. Do not pipe its output into `head` or `less`, which can stop it mid-flash.
+6. Insert the SIM card and power on. Stock Android's first boot takes several minutes. Complete the setup wizard
+   (it may ask for one reboot) and check that mobile data works. Stock Android writes the modem's settings on this first
+   boot, so it should not be skipped. Then power off and continue with step 3.
 
 ## Step 3: Build the Sony `oem` image
 
