@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pessi-v <pessimo@posteo.net>
+Date: Thu, 19 Nov 2026 16:20:27 +0000
+Subject: [PATCH] (lilac) qcacld: lilac_peer module parameter for AWDL peers
+
+The firmware passes data only from peers of the vdev, and AWDL sends no
+beacons, so no IBSS peer is ever created for an Apple device. Add a
+write-only parameter /sys/module/wlan/parameters/lilac_peer:
+"<vdev> <mac> <flags>" creates a host and firmware peer (bit 0) and sets
+the host peer to AUTH, sends WMI_PEER_ASSOC (bit 1; legacy rates, or HT
+MCS 0-7 with bit 3) and authorizes it (bit 2); "<vdev> <mac> 0" removes
+it again; "dump" lists the vdevs. owly's lilac backend creates a peer for
+each AWDL peer it hears and removes it when the peer goes.
+---
+ core/dp/txrx/ol_txrx.c  |   28 +++++++++++
+ core/wma/src/wma_mgmt.c |  121 +++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 149 insertions(+)
+
+diff --git a/core/dp/txrx/ol_txrx.c b/core/dp/txrx/ol_txrx.c
+index 237d004f418c8b18dd573979672c12278872980c..f83f31a6285ce43f06b766e90a54a03071f419d4 100644
+--- a/core/dp/txrx/ol_txrx.c
++++ b/core/dp/txrx/ol_txrx.c
+@@ -5721,6 +5721,32 @@ static QDF_STATUS ol_txrx_enqueue_rx_frames(
+  *
+  * Return: None
+  */
++/* lilac peer: MACs created through the lilac_peer knob (wma_mgmt.c); rx from them is logged */
++uint8_t lilac_peer_macs[4][6];
++int lilac_peer_n;
++
++static void lilac_peer_rx_log(struct ol_txrx_peer_t *peer, qdf_nbuf_t list)
++{
++	static uint32_t n;
++	int i, hit = 0;
++	qdf_nbuf_t m;
++
++	for (i = 0; i < lilac_peer_n && i < 4; i++)
++		if (!memcmp(peer->mac_addr.raw, lilac_peer_macs[i], 6))
++			hit = 1;
++	if (!hit)
++		return;
++	for (m = list; m; m = qdf_nbuf_next(m)) {
++		uint32_t len = qdf_nbuf_len(m);
++
++		n++;
++		if (n <= 40 || (n % 200) == 0)
++			pr_debug("lilac peer rx: #%u from %pM state %d local_id %u len %u data %*ph\n",
++			       n, peer->mac_addr.raw, peer->state, peer->local_id, len,
++			       (int)(len < 48 ? len : 48), qdf_nbuf_data(m));
++	}
++}
++
+ void ol_rx_data_process(struct ol_txrx_peer_t *peer,
+ 			qdf_nbuf_t rx_buf_list)
+ {
+@@ -5737,6 +5763,8 @@ void ol_rx_data_process(struct ol_txrx_peer_t *peer,
+ 		goto drop_rx_buf;
+ 	}
+ 
++	lilac_peer_rx_log(peer, rx_buf_list);
++
+ 	qdf_assert(peer->vdev);
+ 
+ 	qdf_spin_lock_bh(&peer->peer_info_lock);
+diff --git a/core/wma/src/wma_mgmt.c b/core/wma/src/wma_mgmt.c
+index 8c631fad611dafd77710f200be3a8774f108f1dc..9f35e0715f00fbcb49a838d4ea81730e97a8800b 100644
+--- a/core/wma/src/wma_mgmt.c
++++ b/core/wma/src/wma_mgmt.c
+@@ -144,6 +144,127 @@ static const struct kernel_param_ops lilac_promisc_ops = {
+ 	.set = lilac_promisc_set,
+ };
+ module_param_cb(lilac_promisc, &lilac_promisc_ops, NULL, 0200);
++
++/* lilac peer: write-only module parameter that creates a peer for a foreign MAC */
++extern uint8_t lilac_peer_macs[4][6];
++extern int lilac_peer_n;
++
++static void lilac_peer_dump(tp_wma_handle wma)
++{
++	int i;
++
++	for (i = 0; i < wma->max_bssid; i++) {
++		struct wma_txrx_node *n = &wma->interfaces[i];
++
++		if (!n->handle)
++			continue;
++		pr_info("lilac peer: vdev %d type %u sub %u bssid %pM peers %d up %d\n", i,
++		       n->type, n->sub_type, n->bssid, n->peer_count,
++		       wma_is_vdev_up(i));
++	}
++}
++
++static int lilac_peer_set(const char *val, const struct kernel_param *kp)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
++	struct cdp_pdev *pdev = cds_get_context(QDF_MODULE_ID_TXRX);
++	unsigned int vdev_id, m[6], flags;
++	uint8_t mac[6];
++	struct cdp_vdev *vdev;
++	void *peer;
++	uint8_t peer_id;
++	QDF_STATUS st;
++	int i;
++
++	if (!wma || !soc || !pdev)
++		return -EAGAIN;
++	if (!strncmp(val, "dump", 4)) {
++		lilac_peer_dump(wma);
++		return 0;
++	}
++	if (sscanf(val, "%u %x:%x:%x:%x:%x:%x %x", &vdev_id, &m[0], &m[1], &m[2],
++		   &m[3], &m[4], &m[5], &flags) != 8)
++		return -EINVAL;
++	if (vdev_id >= wma->max_bssid || !wma->interfaces[vdev_id].handle)
++		return -ENODEV;
++	for (i = 0; i < 6; i++)
++		mac[i] = m[i];
++	vdev = wma->interfaces[vdev_id].handle;
++
++	if (flags == 0) {
++		peer = cdp_peer_find_by_addr(soc, pdev, mac, &peer_id);
++		if (!peer) {
++			pr_info("lilac peer: remove %pM: no such peer\n", mac);
++			return 0;
++		}
++		st = wma_remove_peer(wma, mac, vdev_id, peer, false);
++		pr_info("lilac peer: remove %pM vdev %u: %d\n", mac, vdev_id, st);
++		return 0;
++	}
++
++	if (flags & 1) {
++		st = wma_create_peer(wma, pdev, vdev, mac, WMI_PEER_TYPE_DEFAULT,
++				     vdev_id, false);
++		peer = cdp_peer_find_by_addr_and_vdev(soc, pdev, vdev, mac, &peer_id);
++		pr_info("lilac peer: create %pM vdev %u: %d, host peer %pK local id %u\n",
++		       mac, vdev_id, st, peer, peer ? peer_id : 0xff);
++		if (st != QDF_STATUS_SUCCESS || !peer)
++			return 0;
++		if (lilac_peer_n < 4)
++			memcpy(lilac_peer_macs[lilac_peer_n++], mac, 6);
++		cdp_peer_state_update(soc, pdev, mac, OL_TXRX_PEER_STATE_AUTH);
++		pr_info("lilac peer: %pM host state -> AUTH\n", mac);
++	}
++
++	if (flags & 2) {
++		tpAddStaParams p = qdf_mem_malloc(sizeof(*p));
++		static const uint16_t b[4] = { 2, 4, 11, 22 };
++		static const uint16_t a[8] = { 12, 18, 24, 36, 48, 72, 96, 108 };
++		uint8_t chan = wma->interfaces[vdev_id].channel;
++
++		if (!p)
++			return -ENOMEM;
++		qdf_mem_copy(p->staMac, mac, 6);
++		qdf_mem_copy(p->bssId, wma->interfaces[vdev_id].bssid, 6);
++		p->smesessionId = vdev_id;
++		p->staType = STA_ENTRY_PEER;
++		p->assocId = 1;
++		p->listenInterval = 1;
++		if (chan && chan <= 14)
++			for (i = 0; i < 4 && i < SIR_NUM_11B_RATES; i++)
++				p->supportedRates.llbRates[i] = b[i];
++		for (i = 0; i < 8 && i < SIR_NUM_11A_RATES; i++)
++			p->supportedRates.llaRates[i] = a[i];
++		if (flags & 8) {
++			p->htCapable = 1;
++			p->ch_width = CH_WIDTH_20MHZ;
++			p->supportedRates.supportedMCSSet[0] = 0xff;
++			p->fShortGI20Mhz = 1;
++			p->wmmEnabled = 1;
++			p->ht_caps = 0x11ce;
++			p->maxAmpduSize = 3;
++			p->maxAmpduDensity = 6;
++		}
++		st = wma_send_peer_assoc(wma, (chan && chan <= 14) ?
++					 eSIR_11G_NW_TYPE : eSIR_11A_NW_TYPE, p);
++		pr_info("lilac peer: peer assoc %pM vdev %u chan %u ht %d: %d\n", mac, vdev_id, chan, !!(flags & 8), st);
++		qdf_mem_free(p);
++		/* wma_send_peer_assoc moves the host peer state by staType; put it back to AUTH */
++		cdp_peer_state_update(soc, pdev, mac, OL_TXRX_PEER_STATE_AUTH);
++	}
++
++	if (flags & 4) {
++		st = wma_set_peer_param(wma, mac, WMI_PEER_AUTHORIZE, 1, vdev_id);
++		pr_info("lilac peer: authorize %pM vdev %u: %d\n", mac, vdev_id, st);
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops lilac_peer_ops = {
++	.set = lilac_peer_set,
++};
++module_param_cb(lilac_peer, &lilac_peer_ops, NULL, 0200);
+ #include <wlan_logging_sock_svc.h>
+ 
+ /**

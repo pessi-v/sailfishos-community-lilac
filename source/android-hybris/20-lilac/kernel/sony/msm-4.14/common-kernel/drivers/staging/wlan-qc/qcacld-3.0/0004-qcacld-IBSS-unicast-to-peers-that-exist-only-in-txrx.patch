@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pessi-v <pessimo@posteo.net>
+Date: Thu, 19 Nov 2026 16:20:27 +0000
+Subject: [PATCH] (lilac) qcacld: IBSS unicast to peers that exist only in txrx
+
+hdd_get_transmit_sta_id() looks IBSS unicast up only in HDD's own peer
+table, filled by IBSS peer-join events, which AWDL peers never trigger.
+For a peer created through lilac_peer the lookup fails and the frame is
+dropped. In IBSS mode, fall back to the txrx peer with that MAC
+(cdp_peer_find_by_addr); hdd_is_tx_allowed() then checks its state as
+for any other peer. This lets owly send AWDL data on a packet socket
+through the normal data path, with the firmware's rate control.
+---
+ core/hdd/src/wlan_hdd_tx_rx.c |   18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/core/hdd/src/wlan_hdd_tx_rx.c b/core/hdd/src/wlan_hdd_tx_rx.c
+index de483196b2a4e3d3623f257c4abb04e0d0428a0b..cdbe65088e66cdb7594d036957887a41870b8ba1 100644
+--- a/core/hdd/src/wlan_hdd_tx_rx.c
++++ b/core/hdd/src/wlan_hdd_tx_rx.c
+@@ -468,8 +468,24 @@ static void hdd_get_transmit_sta_id(struct hdd_adapter *adapter,
+ 		 * This check is necessary to make sure station id is not
+ 		 * overwritten for UC traffic in IBSS or NDI mode
+ 		 */
+-		if (mcbc_addr)
++		if (mcbc_addr) {
+ 			*station_id = sta_ctx->broadcast_staid;
++		} else if (QDF_IS_STATUS_ERROR(status) &&
++			   adapter->device_mode == QDF_IBSS_MODE) {
++			/* lilac AWDL: IBSS unicast to a txrx-only peer (lilac_peer) */
++			void *soc = cds_get_context(QDF_MODULE_ID_SOC);
++			void *pdev = cds_get_context(QDF_MODULE_ID_TXRX);
++			uint8_t local_id = HDD_WLAN_INVALID_STA_ID;
++			static unsigned int lilac_n;
++
++			if (soc && pdev &&
++			    cdp_peer_find_by_addr(soc, pdev, dst_addr->bytes,
++						  &local_id))
++				*station_id = local_id;
++			if ((lilac_n++ & 0xff) == 0)
++				pr_debug("lilac ibss tx: %pM -> local id %u (#%u)\n",
++				       dst_addr->bytes, local_id, lilac_n);
++		}
+ 	} else {
+ 		/* For the rest, traffic is directed to AP/P2P GO */
+ 		if (eConnectionState_Associated == sta_ctx->conn_info.connState)

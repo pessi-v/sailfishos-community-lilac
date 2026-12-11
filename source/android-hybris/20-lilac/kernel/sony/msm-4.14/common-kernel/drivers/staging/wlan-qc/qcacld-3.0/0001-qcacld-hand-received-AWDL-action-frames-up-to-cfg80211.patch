@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pessi-v <pessimo@posteo.net>
+Date: Thu, 19 Nov 2026 16:20:27 +0000
+Subject: [PATCH] (lilac) qcacld: hand received AWDL action frames up to cfg80211
+
+The PE layer drops AWDL action frames (category 127, OUI 00:17:f2,
+type 8): lim_process_action_frame_no_session() forwards only public
+GAS/DPP frames, and lim_process_action_frame() forwards vendor frames
+only in STA role. Forward AWDL frames on both paths with
+lim_send_sme_mgmt_frame_ind(), as the driver does for GAS frames (the
+no-session path on SME session 0, so they reach wlan0).
+---
+ core/mac/src/pe/lim/lim_process_action_frame.c |   35 ++++++++++++++++++++++++
+ core/wma/src/wma_mgmt.c                        |   19 +++++++++++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/core/mac/src/pe/lim/lim_process_action_frame.c b/core/mac/src/pe/lim/lim_process_action_frame.c
+index 23f7bc291e192d34ffafd905a91afe27f604c6c8..38cfa019389fd6b13c50cfd15f80acf39959a825 100644
+--- a/core/mac/src/pe/lim/lim_process_action_frame.c
++++ b/core/mac/src/pe/lim/lim_process_action_frame.c
+@@ -2080,6 +2080,24 @@ void lim_process_action_frame(tpAniSirGlobal mac_ctx,
+ 					session,
+ 					WMA_GET_RX_RSSI_NORMALIZED(
+ 					rx_pkt_info));
++		} else if (frame_len >= 5 &&
++			   ((uint8_t *)action_hdr)[1] == 0x00 &&
++			   ((uint8_t *)action_hdr)[2] == 0x17 &&
++			   ((uint8_t *)action_hdr)[3] == 0xf2 &&
++			   ((uint8_t *)action_hdr)[4] == 0x08) {
++			/* lilac awdl rx: forward AWDL frames (OUI 00:17:f2, type 8) */
++			pr_debug("lilac awdl rx: session %d forward a2 %pM\n",
++					   session->smeSessionId, mac_hdr->sa);
++			lim_send_sme_mgmt_frame_ind(mac_ctx,
++					mac_hdr->fc.subType,
++					(uint8_t *) mac_hdr,
++					frame_len +
++					sizeof(tSirMacMgmtHdr),
++					session->smeSessionId,
++					WMA_GET_RX_CH(rx_pkt_info),
++					session,
++					WMA_GET_RX_RSSI_NORMALIZED(
++					rx_pkt_info));
+ 		} else {
+ 			pe_debug("Dropping the vendor specific action frame"
+ 					"beacause of (WES Mode not enabled "
+@@ -2332,6 +2350,23 @@ void lim_process_action_frame_no_session(tpAniSirGlobal pMac, uint8_t *pBd)
+ 			break;
+ 		}
+ 		break;
++	case SIR_MAC_ACTION_VENDOR_SPECIFIC_CATEGORY:
++		/* lilac awdl rx: forward AWDL frames (OUI 00:17:f2, type 8) */
++		if (frame_len >= 5 && pBody[1] == 0x00 && pBody[2] == 0x17 &&
++		    pBody[3] == 0xf2 && pBody[4] == 0x08) {
++			pr_debug("lilac awdl rx: no-session forward a2 %pM\n",
++					   mac_hdr->sa);
++			lim_send_sme_mgmt_frame_ind(pMac,
++					mac_hdr->fc.subType,
++					(uint8_t *) mac_hdr,
++					frame_len + sizeof(tSirMacMgmtHdr), 0,
++					WMA_GET_RX_CH(pBd), NULL,
++					WMA_GET_RX_RSSI_NORMALIZED(pBd));
++			break;
++		}
++		pe_warn("Unhandled action frame without session: %x",
++			       action_hdr->category);
++		break;
+ 	default:
+ 		pe_warn("Unhandled action frame without session: %x",
+ 			       action_hdr->category);
+diff --git a/core/wma/src/wma_mgmt.c b/core/wma/src/wma_mgmt.c
+index 0abe6d9d407d86a5db96d09eea200a40a90a5626..8610d7733c94f350c932958ca9e6b8e0ec84c4e6 100644
+--- a/core/wma/src/wma_mgmt.c
++++ b/core/wma/src/wma_mgmt.c
+@@ -4422,6 +4422,25 @@ static int wma_mgmt_rx_process(void *handle, uint8_t *data,
+ 
+ 	wma_mem_endianness_based_copy(qdf_nbuf_data(wbuf),
+ 			bufp, mgmt_rx_params->buf_len);
++	{
++		/* lilac awdl rx: count action / AWDL frames from firmware */
++		static u32 lilac_act, lilac_awdl;
++		const uint8_t *d = qdf_nbuf_data(wbuf);
++		uint32_t len = mgmt_rx_params->buf_len;
++
++		if (len >= 25 && (d[0] & 0xfc) == 0xd0) {
++			lilac_act++;
++			if ((len) >= 29 && ((d)[0] & 0xfc) == 0xd0 && (d)[24] == 127 && (d)[25] == 0x00 && (d)[26] == 0x17 && (d)[27] == 0xf2 && (d)[28] == 0x08) {
++				lilac_awdl++;
++				pr_debug("lilac awdl rx: wma AWDL a2 %pM a3 %pM rssi %d chan %u (action %u awdl %u)\n",
++						   d + 10, d + 16, mgmt_rx_params->rssi, mgmt_rx_params->channel,
++						   lilac_act, lilac_awdl);
++			} else if (lilac_act % 50 == 1) {
++				pr_debug("lilac awdl rx: wma action cat %u a3 %pM (action %u awdl %u)\n",
++				       d[24], d + 16, lilac_act, lilac_awdl);
++			}
++		}
++	}
+ 
+ 	psoc = (struct wlan_objmgr_psoc *)
+ 				wma_handle->psoc;

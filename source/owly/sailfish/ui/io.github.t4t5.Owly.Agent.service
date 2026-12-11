@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.github.t4t5.Owly.Agent
+Exec=/bin/false
+SystemdService=owly-agent.service

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pessi-v <pessimo@posteo.net>
+Date: Thu, 19 Nov 2026 16:20:28 +0000
+Subject: [PATCH] (lilac) qcacld: lilac_nwifi, AWDL data to the firmware as native-wifi
+
+AWDL data frames written as 802.3 to an IBSS interface carry a length
+field and an AWDL LLC/SNAP body. The firmware took the length field for
+an EtherType and encapsulated unicast frames a second time. With
+/sys/module/wlan/parameters/lilac_nwifi set (1: unicast, 2: multicast
+too), such frames get an 802.11 data header in place of their 802.3
+header (address 3 = the AWDL BSSID) and go to the firmware with the HTT
+packet type native-wifi, so their body goes out unchanged.
+---
+ core/dp/htt/htt_tx.c          |    3 +++
+ core/hdd/src/wlan_hdd_tx_rx.c |   43 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/core/dp/htt/htt_tx.c b/core/dp/htt/htt_tx.c
+index e4244c14566e1e762a3fd8a04fbe7ee9ec71bf52..fb30682165549b10896644e821a5a0bc7a3235a5 100644
+--- a/core/dp/htt/htt_tx.c
++++ b/core/dp/htt/htt_tx.c
+@@ -1753,6 +1753,9 @@ htt_tx_desc_init(htt_pdev_handle pdev,
+ #endif /* HTT_PADDR64 */
+ 
+ 	pkt_type = msdu_info->info.l2_hdr_type;
++	/* LILAC_NWIFI: AWDL data with an 802.11 header from wlan_hdd_tx_rx.c */
++	if (qdf_unlikely(((struct sk_buff *)msdu)->mark == 0x4157444c))
++		pkt_type = htt_pkt_type_native_wifi;
+ 
+ 	if (qdf_likely(pdev->cfg.ce_classify_enabled)) {
+ 		if (qdf_likely(pkt_type == htt_pkt_type_eth2 ||
+diff --git a/core/hdd/src/wlan_hdd_tx_rx.c b/core/hdd/src/wlan_hdd_tx_rx.c
+index cdbe65088e66cdb7594d036957887a41870b8ba1..24cf1004e5f9a6eedc4aa8520b6474246facabf8 100644
+--- a/core/hdd/src/wlan_hdd_tx_rx.c
++++ b/core/hdd/src/wlan_hdd_tx_rx.c
+@@ -30,6 +30,7 @@
+ #include <wlan_hdd_napi.h>
+ #include <linux/netdevice.h>
+ #include <linux/skbuff.h>
++#include <asm/unaligned.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if_ether.h>
+ #include <linux/inetdevice.h>
+@@ -854,6 +855,45 @@ void hdd_tx_rx_collect_connectivity_stats_info(struct sk_buff *skb,
+  *
+  * Return: Always returns NETDEV_TX_OK
+  */
++/* lilac AWDL: AWDL 802.3 frames go to the firmware as native-wifi (lilac_nwifi) */
++static int lilac_nwifi;
++module_param(lilac_nwifi, int, 0644);
++static unsigned int lilac_nwifi_n[2]; /* converted, not converted (no headroom) */
++
++static void lilac_nwifi_convert(struct sk_buff *skb)
++{
++	static const u8 awdl_llc[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2 };
++	static const u8 awdl_bssid[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
++	u8 dst[ETH_ALEN], src[ETH_ALEN];
++	u8 *h;
++
++	if (skb->len < ETH_HLEN + sizeof(awdl_llc) ||
++	    get_unaligned_be16(skb->data + 12) >= 0x600 ||
++	    memcmp(skb->data + ETH_HLEN, awdl_llc, sizeof(awdl_llc)))
++		return;
++	if (is_multicast_ether_addr(skb->data) && lilac_nwifi != 2)
++		return;
++	if (skb_cow_head(skb, 24 - ETH_HLEN)) {
++		if ((lilac_nwifi_n[1]++ & 0xff) == 0)
++			pr_info("lilac nwifi: no headroom (%u)\n", skb_headroom(skb));
++		return;
++	}
++	memcpy(dst, skb->data, ETH_ALEN);
++	memcpy(src, skb->data + ETH_ALEN, ETH_ALEN);
++	skb_pull(skb, ETH_HLEN);
++	h = skb_push(skb, 24);
++	memset(h, 0, 24);
++	h[0] = 0x08; /* data, not to or from a DS */
++	memcpy(h + 4, dst, ETH_ALEN);
++	memcpy(h + 10, src, ETH_ALEN);
++	memcpy(h + 16, awdl_bssid, ETH_ALEN);
++	skb_reset_mac_header(skb);
++	skb->mark = 0x4157444c;
++	if ((lilac_nwifi_n[0]++ & 0xff) == 0)
++		pr_debug("lilac nwifi: converted %u (no headroom %u), %pM len %u\n",
++		       lilac_nwifi_n[0], lilac_nwifi_n[1], dst, skb->len);
++}
++
+ static netdev_tx_t __hdd_hard_start_xmit(struct sk_buff *skb,
+ 					 struct net_device *dev)
+ {
+@@ -1065,6 +1105,9 @@ static netdev_tx_t __hdd_hard_start_xmit(struct sk_buff *skb,
+ 		goto drop_pkt_and_release_skb;
+ 	}
+ 
++	if (adapter->device_mode == QDF_IBSS_MODE && lilac_nwifi)
++		lilac_nwifi_convert(skb);
++
+ 	if (adapter->tx_fn(adapter->txrx_vdev,
+ 		 (qdf_nbuf_t)skb) != NULL) {
+ 		QDF_TRACE(QDF_MODULE_ID_HDD_DATA, QDF_TRACE_LEVEL_INFO_HIGH,

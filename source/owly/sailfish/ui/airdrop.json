@@ -1,0 +1,14 @@
+{
+    "entries": [
+        {
+            "path": "system_settings/connectivity/airdrop/enable_switch",
+            "type": "custom",
+            "title": "AirDrop",
+            "icon": "image://theme/icon-m-share",
+            "params": {
+                "source": "/usr/share/jolla-settings/pages/airdrop/EnableSwitch.qml",
+                "type": "grid"
+            }
+        }
+    ]
+}

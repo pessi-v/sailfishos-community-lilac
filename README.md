@@ -11,7 +11,8 @@ and the included script prepares them (step 3).
 
 ## What you need
 
-- A **Sony Xperia XZ1 Compact, model G8441** (no other model or variant).
+- A **Sony Xperia XZ1 Compact, model G8441**. The Docomo model SO-02K has been reported to work with the changes described in
+  [The Docomo model SO-02K](#the-docomo-model-so-02k). No other model or variant is supported.
 - A computer with `fastboot` (Linux: `android-tools-fastboot`; macOS: `brew install --cask android-platform-tools`), `python3`,
   `unzip`, `gunzip`, and `e2fsprogs` 1.43 or newer (Linux: usually installed; macOS: `brew install e2fsprogs`).
   Windows is untested (the scripts are bash).
@@ -106,6 +107,20 @@ From the [release page](https://github.com/pessi-v/sailfishos-community-lilac/re
 
 The first boot takes several minutes: the storage is resized and Sailfish OS sets itself up. Then the setup wizard starts.
 
+## The Docomo model SO-02K
+
+The guide above is written for the G8441. Installing on the Japanese Docomo model, **SO-02K**, has been reported to work by a user with these
+changes. It has not been tested by the maintainer.
+
+1. **Bootloader:** Sony's unlock service (step 1) does not cover the SO-02K. Its bootloader is unlocked with the XDA guide
+   _"[GUIDE] Sony Xperia XZ1 Compact SO-02K (Docomo) – Bootloader Unlock via Xperable | TWRP & Custom ROMs"_, followed up to and including its
+   step 8. The remaining steps of that guide (TWRP and custom ROMs) are not needed.
+2. **Firmware:** the 47.2.A.11.234 firmware of step 2 is for the global G8441. The SO-02K firmware **SO-02K_47.2.B.5.38** was used instead
+   (found on the Internet Archive).
+3. **Steps 3 and 4** are followed unchanged.
+4. **Flash:** `flash.sh` checks the product name and stops, because it expects `G8441`. In `flash-config.sh`, `"G8441"` on line 13
+   (in `VALID_PRODUCTS`) is replaced with `"SO-02K"`; then step 5 is followed as written.
+
 ## If something goes wrong
 
 - **No blue LED / `fastboot devices` is empty:** unplug, power off completely (hold the power key 10 s), wait 15 s, plug in, hold
@@ -118,6 +133,19 @@ The first boot takes several minutes: the storage is resized and Sailfish OS set
 ## Known issues
 
 Please report issues. Generally things should work, but needs testing.
+
+## AirDrop
+
+Since release 1.5, files can be exchanged with Apple devices over AirDrop (tested with an iPhone and a MacBook Air).
+
+- **On and off:** the **AirDrop** switch in the top menu (it can be added there in Settings > Top menu). It switches itself off after
+  10 minutes. While AirDrop is on, the phone is disconnected from Wi-Fi (the radio is needed for AirDrop); the Wi-Fi connection returns
+  when AirDrop is switched off.
+- **Receiving:** the phone appears as **Xperia lilac** on the Apple device, with AirDrop on the Apple device set to _Everyone_ (or
+  _Everyone for 10 minutes_). Each incoming file is accepted or declined in a dialog on the phone; accepted files are saved in `Downloads`.
+- **Sending:** _Share_ > **AirDrop** in the Gallery, Files and other apps (one file at a time), then the receiving device is chosen from the list.
+- **Known limitations:** a send occasionally stalls and is given up after 30 seconds ("no progress"); sending again normally works. The device
+  name cannot be changed yet, and there is no settings page. Transfers are slower than between Apple devices.
 
 ## What is in the images, and licences
 

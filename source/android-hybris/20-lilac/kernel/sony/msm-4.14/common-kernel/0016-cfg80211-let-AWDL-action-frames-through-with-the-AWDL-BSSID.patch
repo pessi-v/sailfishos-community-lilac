@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pessi-v <pessimo@posteo.net>
+Date: Thu, 19 Nov 2026 16:20:26 +0000
+Subject: [PATCH] (lilac) cfg80211: let AWDL action frames through with the AWDL BSSID
+
+cfg80211_mlme_mgmt_tx() refuses a non-public action frame from an AP or
+IBSS interface whose BSSID (address 3) is not the interface's own. AWDL
+(Apple Wireless Direct Link, AirDrop's link layer) action frames always
+carry the fixed BSSID 00:25:00:ff:94:73. Exempt exactly that frame
+shape: category 127 (vendor specific), OUI 00:17:f2, type 8. The
+source-address check is unchanged.
+---
+ net/wireless/mlme.c |    9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/net/wireless/mlme.c b/net/wireless/mlme.c
+index e33da93eb31a9fa8a01a9904ac04289b3a9ae3fd..7375e9a8d336e81f8d9eb36bb554cb5ac3529c60 100644
+--- a/net/wireless/mlme.c
++++ b/net/wireless/mlme.c
+@@ -639,6 +639,15 @@ int cfg80211_mlme_mgmt_tx(struct cfg80211_registered_device *rdev,
+ 		case NL80211_IFTYPE_AP:
+ 		case NL80211_IFTYPE_P2P_GO:
+ 		case NL80211_IFTYPE_AP_VLAN:
++			/* lilac awdl bssid: AWDL action frames (category 127, OUI 00:17:f2, type 8)
++			 * carry the fixed BSSID 00:25:00:ff:94:73; let them through. */
++			if (mgmt->u.action.category == WLAN_CATEGORY_VENDOR_SPECIFIC &&
++			    params->len >= 24 + 5 &&
++			    params->buf[25] == 0x00 && params->buf[26] == 0x17 &&
++			    params->buf[27] == 0xf2 && params->buf[28] == 0x08) {
++				pr_debug("lilac awdl bssid: AWDL frame, bssid %pM allowed\n", mgmt->bssid);
++				break;
++			}
+ 			if (!ether_addr_equal(mgmt->bssid, wdev_address(wdev)))
+ 				err = -EINVAL;
+ 			break;

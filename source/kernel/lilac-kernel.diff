@@ -1247,3 +1247,458 @@ index eca596a56f46..b4243a6d5b98 100644
  			bt_dev_err(hdev, "Malicious advertising data. Stopping processing");
  			break;
  		}
+diff --git a/net/wireless/mlme.c b/net/wireless/mlme.c
+index e33da93eb31a..7375e9a8d336 100644
+--- a/net/wireless/mlme.c
++++ b/net/wireless/mlme.c
+@@ -639,6 +639,15 @@ int cfg80211_mlme_mgmt_tx(struct cfg80211_registered_device *rdev,
+ 		case NL80211_IFTYPE_AP:
+ 		case NL80211_IFTYPE_P2P_GO:
+ 		case NL80211_IFTYPE_AP_VLAN:
++			/* lilac awdl bssid: AWDL action frames (category 127, OUI 00:17:f2, type 8)
++			 * carry the fixed BSSID 00:25:00:ff:94:73; let them through. */
++			if (mgmt->u.action.category == WLAN_CATEGORY_VENDOR_SPECIFIC &&
++			    params->len >= 24 + 5 &&
++			    params->buf[25] == 0x00 && params->buf[26] == 0x17 &&
++			    params->buf[27] == 0xf2 && params->buf[28] == 0x08) {
++				pr_debug("lilac awdl bssid: AWDL frame, bssid %pM allowed\n", mgmt->bssid);
++				break;
++			}
+ 			if (!ether_addr_equal(mgmt->bssid, wdev_address(wdev)))
+ 				err = -EINVAL;
+ 			break;
+diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/dp/htt/htt_tx.c b/drivers/staging/wlan-qc/qcacld-3.0/core/dp/htt/htt_tx.c
+index e4244c1456..fb30682165 100644
+--- a/drivers/staging/wlan-qc/qcacld-3.0/core/dp/htt/htt_tx.c
++++ b/drivers/staging/wlan-qc/qcacld-3.0/core/dp/htt/htt_tx.c
+@@ -1753,6 +1753,9 @@ htt_tx_desc_init(htt_pdev_handle pdev,
+ #endif /* HTT_PADDR64 */
+ 
+ 	pkt_type = msdu_info->info.l2_hdr_type;
++	/* LILAC_NWIFI: AWDL data with an 802.11 header from wlan_hdd_tx_rx.c */
++	if (qdf_unlikely(((struct sk_buff *)msdu)->mark == 0x4157444c))
++		pkt_type = htt_pkt_type_native_wifi;
+ 
+ 	if (qdf_likely(pdev->cfg.ce_classify_enabled)) {
+ 		if (qdf_likely(pkt_type == htt_pkt_type_eth2 ||
+diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/dp/txrx/ol_txrx.c b/drivers/staging/wlan-qc/qcacld-3.0/core/dp/txrx/ol_txrx.c
+index 237d004f41..f83f31a628 100644
+--- a/drivers/staging/wlan-qc/qcacld-3.0/core/dp/txrx/ol_txrx.c
++++ b/drivers/staging/wlan-qc/qcacld-3.0/core/dp/txrx/ol_txrx.c
+@@ -5721,6 +5721,32 @@ static QDF_STATUS ol_txrx_enqueue_rx_frames(
+  *
+  * Return: None
+  */
++/* lilac peer: MACs created through the lilac_peer knob (wma_mgmt.c); rx from them is logged */
++uint8_t lilac_peer_macs[4][6];
++int lilac_peer_n;
++
++static void lilac_peer_rx_log(struct ol_txrx_peer_t *peer, qdf_nbuf_t list)
++{
++	static uint32_t n;
++	int i, hit = 0;
++	qdf_nbuf_t m;
++
++	for (i = 0; i < lilac_peer_n && i < 4; i++)
++		if (!memcmp(peer->mac_addr.raw, lilac_peer_macs[i], 6))
++			hit = 1;
++	if (!hit)
++		return;
++	for (m = list; m; m = qdf_nbuf_next(m)) {
++		uint32_t len = qdf_nbuf_len(m);
++
++		n++;
++		if (n <= 40 || (n % 200) == 0)
++			pr_debug("lilac peer rx: #%u from %pM state %d local_id %u len %u data %*ph\n",
++			       n, peer->mac_addr.raw, peer->state, peer->local_id, len,
++			       (int)(len < 48 ? len : 48), qdf_nbuf_data(m));
++	}
++}
++
+ void ol_rx_data_process(struct ol_txrx_peer_t *peer,
+ 			qdf_nbuf_t rx_buf_list)
+ {
+@@ -5737,6 +5763,8 @@ void ol_rx_data_process(struct ol_txrx_peer_t *peer,
+ 		goto drop_rx_buf;
+ 	}
+ 
++	lilac_peer_rx_log(peer, rx_buf_list);
++
+ 	qdf_assert(peer->vdev);
+ 
+ 	qdf_spin_lock_bh(&peer->peer_info_lock);
+diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c b/drivers/staging/wlan-qc/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
+index de483196b2..24cf1004e5 100644
+--- a/drivers/staging/wlan-qc/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
++++ b/drivers/staging/wlan-qc/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
+@@ -30,6 +30,7 @@
+ #include <wlan_hdd_napi.h>
+ #include <linux/netdevice.h>
+ #include <linux/skbuff.h>
++#include <asm/unaligned.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if_ether.h>
+ #include <linux/inetdevice.h>
+@@ -468,8 +469,24 @@ static void hdd_get_transmit_sta_id(struct hdd_adapter *adapter,
+ 		 * This check is necessary to make sure station id is not
+ 		 * overwritten for UC traffic in IBSS or NDI mode
+ 		 */
+-		if (mcbc_addr)
++		if (mcbc_addr) {
+ 			*station_id = sta_ctx->broadcast_staid;
++		} else if (QDF_IS_STATUS_ERROR(status) &&
++			   adapter->device_mode == QDF_IBSS_MODE) {
++			/* lilac AWDL: IBSS unicast to a txrx-only peer (lilac_peer) */
++			void *soc = cds_get_context(QDF_MODULE_ID_SOC);
++			void *pdev = cds_get_context(QDF_MODULE_ID_TXRX);
++			uint8_t local_id = HDD_WLAN_INVALID_STA_ID;
++			static unsigned int lilac_n;
++
++			if (soc && pdev &&
++			    cdp_peer_find_by_addr(soc, pdev, dst_addr->bytes,
++						  &local_id))
++				*station_id = local_id;
++			if ((lilac_n++ & 0xff) == 0)
++				pr_debug("lilac ibss tx: %pM -> local id %u (#%u)\n",
++				       dst_addr->bytes, local_id, lilac_n);
++		}
+ 	} else {
+ 		/* For the rest, traffic is directed to AP/P2P GO */
+ 		if (eConnectionState_Associated == sta_ctx->conn_info.connState)
+@@ -838,6 +855,45 @@ void hdd_tx_rx_collect_connectivity_stats_info(struct sk_buff *skb,
+  *
+  * Return: Always returns NETDEV_TX_OK
+  */
++/* lilac AWDL: AWDL 802.3 frames go to the firmware as native-wifi (lilac_nwifi) */
++static int lilac_nwifi;
++module_param(lilac_nwifi, int, 0644);
++static unsigned int lilac_nwifi_n[2]; /* converted, not converted (no headroom) */
++
++static void lilac_nwifi_convert(struct sk_buff *skb)
++{
++	static const u8 awdl_llc[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2 };
++	static const u8 awdl_bssid[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
++	u8 dst[ETH_ALEN], src[ETH_ALEN];
++	u8 *h;
++
++	if (skb->len < ETH_HLEN + sizeof(awdl_llc) ||
++	    get_unaligned_be16(skb->data + 12) >= 0x600 ||
++	    memcmp(skb->data + ETH_HLEN, awdl_llc, sizeof(awdl_llc)))
++		return;
++	if (is_multicast_ether_addr(skb->data) && lilac_nwifi != 2)
++		return;
++	if (skb_cow_head(skb, 24 - ETH_HLEN)) {
++		if ((lilac_nwifi_n[1]++ & 0xff) == 0)
++			pr_info("lilac nwifi: no headroom (%u)\n", skb_headroom(skb));
++		return;
++	}
++	memcpy(dst, skb->data, ETH_ALEN);
++	memcpy(src, skb->data + ETH_ALEN, ETH_ALEN);
++	skb_pull(skb, ETH_HLEN);
++	h = skb_push(skb, 24);
++	memset(h, 0, 24);
++	h[0] = 0x08; /* data, not to or from a DS */
++	memcpy(h + 4, dst, ETH_ALEN);
++	memcpy(h + 10, src, ETH_ALEN);
++	memcpy(h + 16, awdl_bssid, ETH_ALEN);
++	skb_reset_mac_header(skb);
++	skb->mark = 0x4157444c;
++	if ((lilac_nwifi_n[0]++ & 0xff) == 0)
++		pr_debug("lilac nwifi: converted %u (no headroom %u), %pM len %u\n",
++		       lilac_nwifi_n[0], lilac_nwifi_n[1], dst, skb->len);
++}
++
+ static netdev_tx_t __hdd_hard_start_xmit(struct sk_buff *skb,
+ 					 struct net_device *dev)
+ {
+@@ -1049,6 +1105,9 @@ static netdev_tx_t __hdd_hard_start_xmit(struct sk_buff *skb,
+ 		goto drop_pkt_and_release_skb;
+ 	}
+ 
++	if (adapter->device_mode == QDF_IBSS_MODE && lilac_nwifi)
++		lilac_nwifi_convert(skb);
++
+ 	if (adapter->tx_fn(adapter->txrx_vdev,
+ 		 (qdf_nbuf_t)skb) != NULL) {
+ 		QDF_TRACE(QDF_MODULE_ID_HDD_DATA, QDF_TRACE_LEVEL_INFO_HIGH,
+diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/mac/src/pe/lim/lim_process_action_frame.c b/drivers/staging/wlan-qc/qcacld-3.0/core/mac/src/pe/lim/lim_process_action_frame.c
+index 23f7bc291e..38cfa01938 100644
+--- a/drivers/staging/wlan-qc/qcacld-3.0/core/mac/src/pe/lim/lim_process_action_frame.c
++++ b/drivers/staging/wlan-qc/qcacld-3.0/core/mac/src/pe/lim/lim_process_action_frame.c
+@@ -2080,6 +2080,24 @@ void lim_process_action_frame(tpAniSirGlobal mac_ctx,
+ 					session,
+ 					WMA_GET_RX_RSSI_NORMALIZED(
+ 					rx_pkt_info));
++		} else if (frame_len >= 5 &&
++			   ((uint8_t *)action_hdr)[1] == 0x00 &&
++			   ((uint8_t *)action_hdr)[2] == 0x17 &&
++			   ((uint8_t *)action_hdr)[3] == 0xf2 &&
++			   ((uint8_t *)action_hdr)[4] == 0x08) {
++			/* lilac awdl rx: forward AWDL frames (OUI 00:17:f2, type 8) */
++			pr_debug("lilac awdl rx: session %d forward a2 %pM\n",
++					   session->smeSessionId, mac_hdr->sa);
++			lim_send_sme_mgmt_frame_ind(mac_ctx,
++					mac_hdr->fc.subType,
++					(uint8_t *) mac_hdr,
++					frame_len +
++					sizeof(tSirMacMgmtHdr),
++					session->smeSessionId,
++					WMA_GET_RX_CH(rx_pkt_info),
++					session,
++					WMA_GET_RX_RSSI_NORMALIZED(
++					rx_pkt_info));
+ 		} else {
+ 			pe_debug("Dropping the vendor specific action frame"
+ 					"beacause of (WES Mode not enabled "
+@@ -2332,6 +2350,23 @@ void lim_process_action_frame_no_session(tpAniSirGlobal pMac, uint8_t *pBd)
+ 			break;
+ 		}
+ 		break;
++	case SIR_MAC_ACTION_VENDOR_SPECIFIC_CATEGORY:
++		/* lilac awdl rx: forward AWDL frames (OUI 00:17:f2, type 8) */
++		if (frame_len >= 5 && pBody[1] == 0x00 && pBody[2] == 0x17 &&
++		    pBody[3] == 0xf2 && pBody[4] == 0x08) {
++			pr_debug("lilac awdl rx: no-session forward a2 %pM\n",
++					   mac_hdr->sa);
++			lim_send_sme_mgmt_frame_ind(pMac,
++					mac_hdr->fc.subType,
++					(uint8_t *) mac_hdr,
++					frame_len + sizeof(tSirMacMgmtHdr), 0,
++					WMA_GET_RX_CH(pBd), NULL,
++					WMA_GET_RX_RSSI_NORMALIZED(pBd));
++			break;
++		}
++		pe_warn("Unhandled action frame without session: %x",
++			       action_hdr->category);
++		break;
+ 	default:
+ 		pe_warn("Unhandled action frame without session: %x",
+ 			       action_hdr->category);
+diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/wma/src/wma_mgmt.c b/drivers/staging/wlan-qc/qcacld-3.0/core/wma/src/wma_mgmt.c
+index 0abe6d9d40..9f35e0715f 100644
+--- a/drivers/staging/wlan-qc/qcacld-3.0/core/wma/src/wma_mgmt.c
++++ b/drivers/staging/wlan-qc/qcacld-3.0/core/wma/src/wma_mgmt.c
+@@ -74,6 +74,197 @@
+ #include "wma_twt.h"
+ #include <wlan_mlme_main.h>
+ #include "wlan_pkt_capture_ucfg_api.h"
++
++/* lilac promisc knob: write-only module parameter that sends the firmware's promiscuous-rx commands */
++#include <linux/moduleparam.h>
++
++static QDF_STATUS lilac_send_rx_filter_promisc(tp_wma_handle wma, uint32_t enable)
++{
++	wmi_pdev_set_rx_filter_promiscuous_cmd_fixed_param *cmd;
++	uint16_t len = sizeof(*cmd);
++	wmi_buf_t buf = wmi_buf_alloc(wma->wmi_handle, len);
++	QDF_STATUS ret;
++
++	if (!buf)
++		return QDF_STATUS_E_NOMEM;
++	cmd = (wmi_pdev_set_rx_filter_promiscuous_cmd_fixed_param *)wmi_buf_data(buf);
++	WMITLV_SET_HDR(&cmd->tlv_header,
++		WMITLV_TAG_STRUC_wmi_pdev_set_rx_filter_promiscuous_cmd_fixed_param,
++		WMITLV_GET_STRUCT_TLVLEN(wmi_pdev_set_rx_filter_promiscuous_cmd_fixed_param));
++	cmd->pdev_id = WMI_PDEV_ID_SOC;
++	cmd->rx_filter_promiscuous_enable = enable;
++	ret = wmi_unified_cmd_send(wma->wmi_handle, buf, len,
++				   WMI_PDEV_SET_RX_FILTER_PROMISCUOUS_CMDID);
++	if (QDF_IS_STATUS_ERROR(ret))
++		wmi_buf_free(buf);
++	return ret;
++}
++
++static QDF_STATUS lilac_send_pdev_promisc_param(tp_wma_handle wma, uint32_t value)
++{
++	wmi_pdev_set_param_cmd_fixed_param *cmd;
++	uint16_t len = sizeof(*cmd);
++	wmi_buf_t buf = wmi_buf_alloc(wma->wmi_handle, len);
++	QDF_STATUS ret;
++
++	if (!buf)
++		return QDF_STATUS_E_NOMEM;
++	cmd = (wmi_pdev_set_param_cmd_fixed_param *)wmi_buf_data(buf);
++	WMITLV_SET_HDR(&cmd->tlv_header,
++		WMITLV_TAG_STRUC_wmi_pdev_set_param_cmd_fixed_param,
++		WMITLV_GET_STRUCT_TLVLEN(wmi_pdev_set_param_cmd_fixed_param));
++	cmd->pdev_id = WMI_PDEV_ID_SOC;
++	cmd->param_id = WMI_PDEV_PARAM_SET_PROMISC_MODE_CMDID;
++	cmd->param_value = value;
++	ret = wmi_unified_cmd_send(wma->wmi_handle, buf, len,
++				   WMI_PDEV_SET_PARAM_CMDID);
++	if (QDF_IS_STATUS_ERROR(ret))
++		wmi_buf_free(buf);
++	return ret;
++}
++
++static int lilac_promisc_set(const char *val, const struct kernel_param *kp)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	unsigned int v;
++	QDF_STATUS r1, r2;
++
++	if (kstrtouint(val, 0, &v))
++		return -EINVAL;
++	if (!wma || !wma->wmi_handle)
++		return -EAGAIN;
++	r1 = lilac_send_rx_filter_promisc(wma, v & 1);
++	r2 = lilac_send_pdev_promisc_param(wma, (v >> 1) & 1);
++	pr_info("lilac promisc knob: v %u: RX_FILTER_PROMISCUOUS(%u) send %d, PDEV_PARAM 0x62(%u) send %d\n",
++	       v, v & 1, r1, (v >> 1) & 1, r2);
++	return 0;
++}
++
++static const struct kernel_param_ops lilac_promisc_ops = {
++	.set = lilac_promisc_set,
++};
++module_param_cb(lilac_promisc, &lilac_promisc_ops, NULL, 0200);
++
++/* lilac peer: write-only module parameter that creates a peer for a foreign MAC */
++extern uint8_t lilac_peer_macs[4][6];
++extern int lilac_peer_n;
++
++static void lilac_peer_dump(tp_wma_handle wma)
++{
++	int i;
++
++	for (i = 0; i < wma->max_bssid; i++) {
++		struct wma_txrx_node *n = &wma->interfaces[i];
++
++		if (!n->handle)
++			continue;
++		pr_info("lilac peer: vdev %d type %u sub %u bssid %pM peers %d up %d\n", i,
++		       n->type, n->sub_type, n->bssid, n->peer_count,
++		       wma_is_vdev_up(i));
++	}
++}
++
++static int lilac_peer_set(const char *val, const struct kernel_param *kp)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
++	struct cdp_pdev *pdev = cds_get_context(QDF_MODULE_ID_TXRX);
++	unsigned int vdev_id, m[6], flags;
++	uint8_t mac[6];
++	struct cdp_vdev *vdev;
++	void *peer;
++	uint8_t peer_id;
++	QDF_STATUS st;
++	int i;
++
++	if (!wma || !soc || !pdev)
++		return -EAGAIN;
++	if (!strncmp(val, "dump", 4)) {
++		lilac_peer_dump(wma);
++		return 0;
++	}
++	if (sscanf(val, "%u %x:%x:%x:%x:%x:%x %x", &vdev_id, &m[0], &m[1], &m[2],
++		   &m[3], &m[4], &m[5], &flags) != 8)
++		return -EINVAL;
++	if (vdev_id >= wma->max_bssid || !wma->interfaces[vdev_id].handle)
++		return -ENODEV;
++	for (i = 0; i < 6; i++)
++		mac[i] = m[i];
++	vdev = wma->interfaces[vdev_id].handle;
++
++	if (flags == 0) {
++		peer = cdp_peer_find_by_addr(soc, pdev, mac, &peer_id);
++		if (!peer) {
++			pr_info("lilac peer: remove %pM: no such peer\n", mac);
++			return 0;
++		}
++		st = wma_remove_peer(wma, mac, vdev_id, peer, false);
++		pr_info("lilac peer: remove %pM vdev %u: %d\n", mac, vdev_id, st);
++		return 0;
++	}
++
++	if (flags & 1) {
++		st = wma_create_peer(wma, pdev, vdev, mac, WMI_PEER_TYPE_DEFAULT,
++				     vdev_id, false);
++		peer = cdp_peer_find_by_addr_and_vdev(soc, pdev, vdev, mac, &peer_id);
++		pr_info("lilac peer: create %pM vdev %u: %d, host peer %pK local id %u\n",
++		       mac, vdev_id, st, peer, peer ? peer_id : 0xff);
++		if (st != QDF_STATUS_SUCCESS || !peer)
++			return 0;
++		if (lilac_peer_n < 4)
++			memcpy(lilac_peer_macs[lilac_peer_n++], mac, 6);
++		cdp_peer_state_update(soc, pdev, mac, OL_TXRX_PEER_STATE_AUTH);
++		pr_info("lilac peer: %pM host state -> AUTH\n", mac);
++	}
++
++	if (flags & 2) {
++		tpAddStaParams p = qdf_mem_malloc(sizeof(*p));
++		static const uint16_t b[4] = { 2, 4, 11, 22 };
++		static const uint16_t a[8] = { 12, 18, 24, 36, 48, 72, 96, 108 };
++		uint8_t chan = wma->interfaces[vdev_id].channel;
++
++		if (!p)
++			return -ENOMEM;
++		qdf_mem_copy(p->staMac, mac, 6);
++		qdf_mem_copy(p->bssId, wma->interfaces[vdev_id].bssid, 6);
++		p->smesessionId = vdev_id;
++		p->staType = STA_ENTRY_PEER;
++		p->assocId = 1;
++		p->listenInterval = 1;
++		if (chan && chan <= 14)
++			for (i = 0; i < 4 && i < SIR_NUM_11B_RATES; i++)
++				p->supportedRates.llbRates[i] = b[i];
++		for (i = 0; i < 8 && i < SIR_NUM_11A_RATES; i++)
++			p->supportedRates.llaRates[i] = a[i];
++		if (flags & 8) {
++			p->htCapable = 1;
++			p->ch_width = CH_WIDTH_20MHZ;
++			p->supportedRates.supportedMCSSet[0] = 0xff;
++			p->fShortGI20Mhz = 1;
++			p->wmmEnabled = 1;
++			p->ht_caps = 0x11ce;
++			p->maxAmpduSize = 3;
++			p->maxAmpduDensity = 6;
++		}
++		st = wma_send_peer_assoc(wma, (chan && chan <= 14) ?
++					 eSIR_11G_NW_TYPE : eSIR_11A_NW_TYPE, p);
++		pr_info("lilac peer: peer assoc %pM vdev %u chan %u ht %d: %d\n", mac, vdev_id, chan, !!(flags & 8), st);
++		qdf_mem_free(p);
++		/* wma_send_peer_assoc moves the host peer state by staType; put it back to AUTH */
++		cdp_peer_state_update(soc, pdev, mac, OL_TXRX_PEER_STATE_AUTH);
++	}
++
++	if (flags & 4) {
++		st = wma_set_peer_param(wma, mac, WMI_PEER_AUTHORIZE, 1, vdev_id);
++		pr_info("lilac peer: authorize %pM vdev %u: %d\n", mac, vdev_id, st);
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops lilac_peer_ops = {
++	.set = lilac_peer_set,
++};
++module_param_cb(lilac_peer, &lilac_peer_ops, NULL, 0200);
+ #include <wlan_logging_sock_svc.h>
+ 
+ /**
+@@ -4422,6 +4613,25 @@ static int wma_mgmt_rx_process(void *handle, uint8_t *data,
+ 
+ 	wma_mem_endianness_based_copy(qdf_nbuf_data(wbuf),
+ 			bufp, mgmt_rx_params->buf_len);
++	{
++		/* lilac awdl rx: count action / AWDL frames from firmware */
++		static u32 lilac_act, lilac_awdl;
++		const uint8_t *d = qdf_nbuf_data(wbuf);
++		uint32_t len = mgmt_rx_params->buf_len;
++
++		if (len >= 25 && (d[0] & 0xfc) == 0xd0) {
++			lilac_act++;
++			if ((len) >= 29 && ((d)[0] & 0xfc) == 0xd0 && (d)[24] == 127 && (d)[25] == 0x00 && (d)[26] == 0x17 && (d)[27] == 0xf2 && (d)[28] == 0x08) {
++				lilac_awdl++;
++				pr_debug("lilac awdl rx: wma AWDL a2 %pM a3 %pM rssi %d chan %u (action %u awdl %u)\n",
++						   d + 10, d + 16, mgmt_rx_params->rssi, mgmt_rx_params->channel,
++						   lilac_act, lilac_awdl);
++			} else if (lilac_act % 50 == 1) {
++				pr_debug("lilac awdl rx: wma action cat %u a3 %pM (action %u awdl %u)\n",
++				       d[24], d + 16, lilac_act, lilac_awdl);
++			}
++		}
++	}
+ 
+ 	psoc = (struct wlan_objmgr_psoc *)
+ 				wma_handle->psoc;

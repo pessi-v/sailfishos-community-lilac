@@ -1,0 +1,10 @@
+TEMPLATE = lib
+TARGET = owlyairdroptransferplugin
+CONFIG += plugin link_pkgconfig
+QT += dbus
+PKGCONFIG += nemotransferengine-qt5
+INCLUDEPATH += /usr/include/TransferEngine-qt5
+HEADERS += airdroptransfer.h
+SOURCES += airdroptransfer.cpp
+target.path = $$[QT_INSTALL_LIBS]/nemo-transferengine/plugins/transfer
+INSTALLS += target

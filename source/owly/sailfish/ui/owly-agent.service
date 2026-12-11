@@ -1,0 +1,12 @@
+# `owly agent`: AirDrop for the session (io.github.t4t5.Owly.Agent on the session bus), for the top
+# menu's AirDrop switch. D-Bus starts it on the first call (io.github.t4t5.Owly.Agent.service).
+[Unit]
+Description=AirDrop agent (owly)
+After=lipstick.service
+
+[Service]
+Type=dbus
+BusName=io.github.t4t5.Owly.Agent
+# Its own log: Sailfish's journal is 1 MB in RAM, and the test kernel's debug lines fill it in minutes.
+ExecStart=/bin/sh -c 'mkdir -p "$HOME/.local/state/owly" && exec /usr/bin/owly agent --name "Xperia lilac" 2>>"$HOME/.local/state/owly/agent.log"'
+Restart=on-failure

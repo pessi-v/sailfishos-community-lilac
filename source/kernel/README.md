@@ -1,17 +1,20 @@
 # Kernel source
 
-The kernel in `hybris-boot.img` (Linux 4.14.264, version string `4.14.264-g992d314fe6cf`, build `#1 SMP PREEMPT Sun Nov 15 18:29:31 UTC 2026`) is
+The kernel in `hybris-boot.img` (Linux 4.14.264, version string `4.14.264-g1a3c5aa1b24d`, build `#1 SMP PREEMPT Thu Dec 10 23:02:41 UTC 2026`) is
 built from:
 
 - upstream: <https://github.com/mer-hybris/android_kernel_sony_msm>, branch `hybris-sony-aosp/LA.UM.7.1.r1`, commit
   `8db245937d42dbfd0f61f3a14871a3215098d9f0`, with its submodules (for example `wireguard-linux-compat`, `drivers/staging/wlan-qc/*`) at the revisions that commit records
-- plus [`lilac-kernel.diff`](lilac-kernel.diff): the changes made for this device, 19 files (17 modified, 2 new)
+- plus [`lilac-kernel.diff`](lilac-kernel.diff): the changes made for this device, 25 files (23 modified, 2 new), five of them in the `drivers/staging/wlan-qc/qcacld-3.0` submodule
 - kernel headers: `kernel-sony-msm-4.14-headers` at the revision in [`../android-hybris/manifest-pinned.xml`](../android-hybris/manifest-pinned.xml)
 
 What the changes are, in short: UFS device-detection retry and reference-clock handling, a Bluetooth advertising-report fix, camera flash driving both LED
 strings, no spurious 0 % battery capacity from the fuel gauge, modem (MSS) bring-up clock and reset ordering, a light-sensor time fix, ION legacy
-interface for the Android HAL, device-tree changes for the lilac, and defconfig options (for example Bluetooth RFCOMM/BNEP/HIDP, and run-queue statistics, which the interrupt balancer of the vendor blobs needs). The exact changes are in the diff. The same changes, one commit each, are the kernel patches in
-[`../android-hybris/20-lilac/kernel/sony/msm-4.14/common-kernel/`](../android-hybris/20-lilac/kernel/sony/msm-4.14/common-kernel/).
+interface for the Android HAL, device-tree changes for the lilac, and defconfig options (for example Bluetooth RFCOMM/BNEP/HIDP, and run-queue statistics, which the interrupt balancer of the vendor blobs needs), and the Wi-Fi changes that AirDrop uses: AWDL action frames are passed up to cfg80211, and the
+`qcacld-3.0` driver gets three module parameters (`lilac_promisc`, `lilac_peer`, `lilac_nwifi`) that are off by default and are switched on only while AirDrop
+is on. The exact changes are in the diff. The same changes, one commit each, are the kernel patches in
+[`../android-hybris/20-lilac/kernel/sony/msm-4.14/common-kernel/`](../android-hybris/20-lilac/kernel/sony/msm-4.14/common-kernel/) (the `qcacld-3.0` ones in its
+`drivers/staging/wlan-qc/qcacld-3.0/` subdirectory).
 
 ## Rebuild
 
@@ -30,7 +33,7 @@ make $ARGS -j4 Image.gz-dtb          # result: arch/arm64/boot/Image.gz-dtb
 `CROSS_COMPILE_ARM32` is required (the compat vDSO does not build without it). The resulting `.config` equals [`lilac-shipped.config`](lilac-shipped.config) (compare
 the sorted lines that do not start with `#`; no difference was found when this was checked).
 
-The shipped kernel image is `Image.gz-dtb`, 13,858,448 bytes, md5 `d7e0df1d33e57c6c36b6cf0e44e06fd9`. A rebuild will not match byte for byte (timestamp and host
+The shipped kernel image is `Image.gz-dtb`, 13,861,827 bytes, md5 `b3fbfa9d0e8378650ad40c69bdf82867`. A rebuild will not match byte for byte (timestamp and host
 name are embedded), but the sources and configuration are the same.
 
 The boot image that wraps this kernel is described in [`../boot-image/README.md`](../boot-image/README.md).

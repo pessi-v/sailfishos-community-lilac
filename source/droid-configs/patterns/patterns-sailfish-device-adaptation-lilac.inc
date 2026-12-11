@@ -122,6 +122,12 @@ Requires: dummy_netd
 # disconnect's wakelock would otherwise abort every suspend while Wi-Fi is on).
 Requires: sailfish-connman-plugin-suspend
 
+# AirDrop (owly with the lilac radio backend; needs the kernel's AWDL patches, common-kernel 0016 and
+# qcacld-3.0 0001-0005): the radio service and agent, the Accept/Decline dialog, and the share-menu method.
+Requires: owly
+Requires: owly-ask
+Requires: owly-airdrop-share
+
 %description -n patterns-sailfish-device-adaptation-lilac
 Pattern with packages for lilac HW Adaptation
 

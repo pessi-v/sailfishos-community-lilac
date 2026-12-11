@@ -1,0 +1,2850 @@
+diff --git a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
+index e0a80be..61b5c17 100644
+--- a/crates/owly-airdrop/src/driver/receiver.rs
++++ b/crates/owly-airdrop/src/driver/receiver.rs
+@@ -23,7 +23,8 @@ use super::tls::{self, Identity};
+ use crate::proto::messages::{AskRequest, DiscoverRequest, Offer};
+ use crate::proto::receiver::{Answer, Config, Connection, Event};
+ 
+-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
++// lilac: raised from 10 s for the slow single-channel AWDL link.
++const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(40);
+ /// Most connections from one address at a time.
+ const MAX_PER_PEER: usize = 4;
+ /// An upload must bring at least this much in every `RATE_WINDOW`, about
+diff --git a/crates/owly-airdrop/src/driver/sender.rs b/crates/owly-airdrop/src/driver/sender.rs
+index 17c610c..be89e04 100644
+--- a/crates/owly-airdrop/src/driver/sender.rs
++++ b/crates/owly-airdrop/src/driver/sender.rs
+@@ -27,11 +27,12 @@ use crate::proto::mdns::{SUPPORTS_DVZIP, SUPPORTS_MIXED_TYPES, SUPPORTS_PIPELINI
+ use crate::proto::messages::{AskFile, Offer};
+ use crate::proto::sender::{self, Action, Config, Outcome, Receiver, ResponseReader, Transfer};
+ 
+-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+-const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
++// lilac: AWDL on one channel that Apple peers visit in 1 slot of 16 is slow; all send-path timeouts raised.
++const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
++const DISCOVER_TIMEOUT: Duration = Duration::from_secs(40);
+ /// A write the receiver doesn't take in this long fails the transfer, so a
+ /// receiver that stops reading can't hold the sender forever (SEC-10).
+-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
++const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+ 
+ /// What to send.
+ #[derive(Debug, Clone)]
+diff --git a/crates/owly-airdrop/src/proto/mdns.rs b/crates/owly-airdrop/src/proto/mdns.rs
+index f0cc257..9336df5 100644
+--- a/crates/owly-airdrop/src/proto/mdns.rs
++++ b/crates/owly-airdrop/src/proto/mdns.rs
+@@ -30,6 +30,7 @@ pub mod rtype {
+     pub const TXT: u16 = 16;
+     pub const AAAA: u16 = 28;
+     pub const SRV: u16 = 33;
++    pub const NSEC: u16 = 47;
+     pub const ANY: u16 = 255;
+ }
+ 
+@@ -467,6 +468,24 @@ impl Service {
+         ]
+     }
+ 
++    /// The host has an AAAA record and nothing else: an NSEC record naming
++    /// itself as the next name, with a type bitmap of AAAA alone (RFC 6762
++    /// §6.1, RFC 4034 §4.1).
++    fn no_ipv4(&self) -> Record {
++        let host = Name::host(&self.host);
++        let mut data = Vec::new();
++        encode_name(&host, &mut data);
++        // Window 0, 4 bytes of bitmap, type 28 (AAAA): byte 3, bit 0x08.
++        data.extend_from_slice(&[0x00, 0x04, 0x00, 0x00, 0x00, 0x08]);
++        Record {
++            name: host,
++            rtype: rtype::NSEC,
++            cache_flush: true,
++            ttl: HOST_TTL,
++            data: RData::Other(data),
++        }
++    }
++
+     /// An unsolicited response with every record (RFC 6762 §8.3).
+     pub fn announcement(&self) -> Vec<u8> {
+         Message {
+@@ -500,6 +519,7 @@ impl Service {
+         }
+         let records = self.records();
+         let [ptr, srv, txt, aaaa] = [0, 1, 2, 3].map(|i| &records[i]);
++        let no_a = self.no_ipv4();
+         let mut answers: Vec<&Record> = Vec::new();
+         let mut additional: Vec<&Record> = Vec::new();
+         let wants = |q: &Question, t: u16| q.qtype == t || q.qtype == rtype::ANY;
+@@ -528,6 +548,14 @@ impl Service {
+             if q.name == aaaa.name && wants(q, rtype::AAAA) {
+                 answers.push(aaaa);
+             }
++            // RFC 6762 §6.1: a name we own, a type it hasn't: say so, with
++            // an NSEC record, and give the address it has (§6.2). An iPhone
++            // asks for the host's A record and, unanswered, never connects
++            // back (lilac run 61).
++            if q.name == aaaa.name && q.qtype == rtype::A {
++                answers.push(&no_a);
++                additional.push(aaaa);
++            }
+         }
+         if answers.is_empty() {
+             return None;
+@@ -1047,6 +1075,31 @@ mod tests {
+         assert!(legacy.unicast && m.questions.len() == 1 && m.answers[0].ttl == 10);
+     }
+ 
++    #[test]
++    fn an_a_query_for_the_host_gets_an_nsec_and_the_aaaa() {
++        let s = service();
++        let query = Message {
++            questions: vec![Question {
++                name: Name::host(&s.host),
++                qtype: rtype::A,
++                unicast: false,
++            }],
++            ..Message::default()
++        };
++        let reply = s.answer(&query, false).unwrap();
++        let m = Message::decode(&reply.message).unwrap();
++        assert_eq!(m.answers.len(), 1);
++        assert_eq!(m.answers[0].rtype, rtype::NSEC);
++        assert!(m.answers[0].cache_flush);
++        let mut next = Vec::new();
++        encode_name(&Name::host(&s.host), &mut next);
++        let RData::Other(data) = &m.answers[0].data else { panic!("NSEC data") };
++        assert_eq!(&data[..next.len()], &next[..]);
++        assert_eq!(&data[next.len()..], &[0, 4, 0, 0, 0, 8]);
++        assert_eq!(m.additional.len(), 1);
++        assert_eq!(m.additional[0].rtype, rtype::AAAA);
++    }
++
+     // spec: MDNS-6
+     #[test]
+     fn browser_reports_only_resolved_instances() {
+diff --git a/crates/owly-airdrop/src/proto/sender.rs b/crates/owly-airdrop/src/proto/sender.rs
+index d2f990c..7175817 100644
+--- a/crates/owly-airdrop/src/proto/sender.rs
++++ b/crates/owly-airdrop/src/proto/sender.rs
+@@ -15,10 +15,11 @@ use super::messages::{AskRequest, DiscoverRequest, DiscoverResponse, Offer};
+ use super::plist;
+ 
+ /// ASK-2a: longer than the receiver's 15 s, so a slow user isn't cut off.
+-pub const ASK_TIMEOUT: Duration = Duration::from_secs(20);
++// lilac: raised from 20 s; on the slow lilac link the Mac's answer came after the prompt was accepted (run 39).
++pub const ASK_TIMEOUT: Duration = Duration::from_secs(120);
+ 
+ /// How long to wait for the `/Upload` response once the body is sent.
+-pub const UPLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
++pub const UPLOAD_RESPONSE_TIMEOUT: Duration = Duration::from_secs(180);
+ 
+ /// Largest response body accepted.
+ const MAX_RESPONSE: u64 = 1 << 20;
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index 7af678e..947d8b1 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -120,6 +120,21 @@ pub struct Config {
+     pub neighbour_echo: bool,
+     /// Most peers tracked: [`MAX_PEERS`] by default.
+     pub max_peers: usize,
++    /// Announce HT capabilities in PSFs and MIFs. Without them a peer sends
++    /// legacy rates and sets up no Block Ack session (lilac: off for run 44).
++    pub advertise_ht: bool,
++    /// The HT capabilities announced when `advertise_ht`: `ONE_STREAM` by
++    /// default, `ONE_STREAM_20MHZ` for a radio held at 20 MHz.
++    pub ht: HtCapabilities,
++    /// The country the Data Path State announces, NUL-terminated. Legacy's
++    /// `X0` by default. Apple devices announce their own (an iPhone: `DE`);
++    /// with `X0` neither a Mac (lilac runs 46 to 49) nor an iPhone (lilac
++    /// run 61) started a connection on channel 44, while on channel 6 they did.
++    pub country: [u8; 3],
++    /// The Data Path State's social channel map, bit 0 channel 6, bit 1
++    /// channel 44, bit 2 channel 149. `None`: the master channel's bit only.
++    /// An iPhone announces `0x0003` (6 and 44); lilac run 62 tries the same.
++    pub social_map: Option<u16>,
+ }
+ 
+ impl Config {
+@@ -138,6 +153,10 @@ impl Config {
+             rssi_threshold: Some(-65),
+             neighbour_echo: true,
+             max_peers: MAX_PEERS,
++            advertise_ht: true,
++            ht: HT,
++            country: *b"X0\0",
++            social_map: None,
+         }
+     }
+ }
+@@ -693,7 +712,9 @@ impl Node {
+             psf_interval_tu: PSF_INTERVAL_TU,
+             sequence: &self.sequence,
+             election: &self.election,
+-            ht: Some(HT),
++            ht: self.cfg.advertise_ht.then_some(self.cfg.ht),
++            country: self.cfg.country,
++            social_map: self.cfg.social_map,
+         };
+         let mif = subtype == frame::subtype::MIF;
+         let bytes = frame::action_frame(self.cfg.addr, seq, subtype, now.micros() as u32, |out| {
+diff --git a/crates/owly-awdl/src/tlv.rs b/crates/owly-awdl/src/tlv.rs
+index 03695f8..161f090 100644
+--- a/crates/owly-awdl/src/tlv.rs
++++ b/crates/owly-awdl/src/tlv.rs
+@@ -185,6 +185,17 @@ impl HtCapabilities {
+         rx_mcs: 0xff,
+     };
+ 
++    /// `ONE_STREAM` for a 20 MHz cell: without "20/40 MHz" (bit 1), short
++    /// GI at 40 MHz (bit 6) and DSSS/CCK at 40 MHz (bit 12). With those, an
++    /// Apple peer on 5 GHz sends to us 40 MHz wide, which a 20 MHz cell
++    /// can't receive (lilac, 2026-11-19: a Mac sent nothing decodable on
++    /// channel 44, an iPhone never got past browsing there).
++    pub const ONE_STREAM_20MHZ: HtCapabilities = HtCapabilities {
++        capabilities: 0x11ce & !(0x0002 | 0x0040 | 0x1000),
++        ampdu_params: 0x1b,
++        rx_mcs: 0xff,
++    };
++
+     /// The mask may be longer than one byte; bits past MCS 31 are
+     /// dropped.
+     pub fn parse(value: &[u8]) -> Result<HtCapabilities, Error> {
+@@ -352,6 +363,12 @@ pub struct Own<'a> {
+     pub sequence: &'a Sequence,
+     pub election: &'a crate::election::Election,
+     pub ht: Option<HtCapabilities>,
++    /// The country in the Data Path State, NUL-terminated: legacy's `X0`, or
++    /// two letters such as `DE` (see [`crate::node::Config::country`]).
++    pub country: [u8; 3],
++    /// The social channel map to announce, `None` for the master channel's
++    /// bit (see [`crate::node::Config::social_map`]).
++    pub social_map: Option<u16>,
+ }
+ 
+ fn tlv(out: &mut Vec<u8>, kind: u8, value: impl FnOnce(&mut Vec<u8>)) {
+@@ -450,17 +467,19 @@ pub fn put_ht_capabilities(out: &mut Vec<u8>, ht: &HtCapabilities) {
+     });
+ }
+ 
+-/// Data Path State with legacy's flags (`0x8f24`), country `X0`, the master
+-/// channel in the social channel map, and our AWDL address.
++/// Data Path State with legacy's flags (`0x8f24`), our country
++/// ([`Own::country`]), the social channel map ([`Own::social_map`], else the
++/// master channel's bit), and our
++/// AWDL address.
+ pub fn put_data_path_state(out: &mut Vec<u8>, own: &Own) {
+     tlv(out, kind::DATA_PATH_STATE, |v| {
+         v.le16(0x8f24);
+-        v.extend_from_slice(b"X0\0");
+-        v.le16(match own.master_channel.0 {
++        v.extend_from_slice(&own.country);
++        v.le16(own.social_map.unwrap_or(match own.master_channel.0 {
+             6 => 0x0001,
+             44 => 0x0002,
+             _ => 0x0004,
+-        });
++        }));
+         v.mac(own.addr);
+         v.le16(0);
+     });
+@@ -533,6 +552,8 @@ mod tests {
+             sequence: &seq,
+             election: &e,
+             ht: Some(HtCapabilities::ONE_STREAM),
++            country: *b"X0\0",
++            social_map: None,
+         };
+         let mut out = Vec::new();
+         put_all(&mut out, &own, mif);
+@@ -569,6 +590,35 @@ mod tests {
+         assert_eq!((psf.name, psf.ht), (None, Some(HtCapabilities::ONE_STREAM)));
+     }
+ 
++    #[test]
++    fn the_social_channel_map_is_the_master_channel_unless_set() {
++        let seq = Sequence::fixed(Channel(44));
++        let e = Election::own(MacAddr([2, 0, 0, 0, 0, 1]));
++        let map = |social_map| {
++            let own = Own {
++                addr: MacAddr([2, 0, 0, 0, 0, 1]),
++                name: "owly",
++                devclass: devclass::MACOS,
++                channel: 44,
++                master_channel: Channel(44),
++                next_tu: 20,
++                aw_counter: 401,
++                psf_interval_tu: 110,
++                sequence: &seq,
++                election: &e,
++                ht: None,
++                country: *b"DE\0",
++                social_map,
++            };
++            let mut out = Vec::new();
++            put_data_path_state(&mut out, &own);
++            // kind, length, flags, country, then the map
++            u16::from_le_bytes([out[8], out[9]])
++        };
++        assert_eq!(map(None), 0x0002);
++        assert_eq!(map(Some(0x0003)), 0x0003);
++    }
++
+     #[test]
+     fn owls_tlv_lengths() {
+         let body = own_frame(true);
+diff --git a/crates/owly-awdl/tests/node.rs b/crates/owly-awdl/tests/node.rs
+index 5c58b4b..58bc183 100644
+--- a/crates/owly-awdl/tests/node.rs
++++ b/crates/owly-awdl/tests/node.rs
+@@ -63,6 +63,8 @@ fn frame_from(
+         sequence,
+         election: &e,
+         ht: Some(HtCapabilities::ONE_STREAM),
++        country: *b"X0\0",
++        social_map: None,
+     };
+     frame::action_frame(mac, 1, kind, 0, |out| {
+         tlv::put_all(out, &own, kind == subtype::MIF)
+diff --git a/crates/owly-cli/src/agent.rs b/crates/owly-cli/src/agent.rs
+new file mode 100644
+index 0000000..8ea0a4f
+--- /dev/null
++++ b/crates/owly-cli/src/agent.rs
+@@ -0,0 +1,1095 @@
++//! `owly agent`: AirDrop for a desktop session, as a session D-Bus service
++//! (`io.github.t4t5.Owly.Agent`), for the shell's AirDrop toggle and share
++//! target. Written for Sailfish OS (lilac), where the top menu's toggle
++//! turns receiving on for a while and each request is asked about in a
++//! notification.
++//!
++//! | Member | |
++//! |---|---|
++//! | `StartReceiving(u seconds)` | leases the radio from owlyd for `seconds` and receives as `--name` until the lease ends; again while on, starts the time anew |
++//! | `StopReceiving()` | gives the radio back |
++//! | `Accept()`, `Decline()` | answers the request on show (normally the owly-ask dialog answers; in the fallback notification a tap accepts, its buttons call these) |
++//! | `Receiving` (b), `ReceivingUntil` (t, Unix seconds, 0 when off), `Status` (s) | properties, with change signals |
++//! | `Browse(u seconds)`, `StopBrowsing()` | looks for receivers (mDNS and the radio's AWDL peers, with the BLE advert that wakes Apple devices); each one found is signalled once as `ReceiverFound(s id, s name)`, the end as `BrowsingFinished()`. Takes the radio unless receiving has it; `StopBrowsing` gives it back when nothing else needs it, after 15 s for the `Send` that usually follows |
++//! | `Send(s id, as paths) → t` | sends files to a receiver `Browse` found; `TransferProgress(t, t sent, t total)`, then `TransferFinished(t, s outcome)`: `delivered`, `declined`, `canceled` or `failed: …` |
++//! | `CancelTransfer(t)` | stops a transfer |
++//!
++//! The radio comes from owlyd on the system bus (`Radio1.Acquire`), which
++//! polkit allows the session's own components. Received files go to
++//! `--dir` (`~/Downloads`).
++
++use std::collections::HashMap;
++use std::io;
++use std::net::SocketAddrV6;
++use std::path::PathBuf;
++use std::process::ExitCode;
++use std::sync::{Arc, Mutex};
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++use futures_util::StreamExt;
++use owly_airdrop::driver::mdns::{Mdns, Registration};
++use owly_airdrop::driver::receiver::{Options, Receiver, ReceiverEvent, Request};
++use owly_airdrop::driver::sender::{Event, Payload, Sender};
++use owly_airdrop::proto::sender::{self as psender, Outcome};
++use owly_airdrop::driver::tls::Identity;
++use owly_airdrop::proto::mdns::Service;
++use owly_airdrop::proto::messages::Offer;
++use owly_airdrop::proto::receiver::Config;
++use owlyd::api::{self, LinkInfo, RadioProxy};
++use tokio::sync::mpsc;
++use tokio::task::JoinHandle;
++use zbus::object_server::{InterfaceRef, SignalEmitter};
++use zbus::zvariant::Value;
++
++use crate::airdrop::{
++    Interface, Lease, Listed, RECEIVE_PORT, advertise, browse_receivers, burst, discover_peers,
++    random_service_id,
++};
++
++/// A log line with the time (UTC), for the agent's log file: Sailfish's
++/// journal is 1 MB in RAM, and the test kernel fills it in minutes.
++macro_rules! say {
++    ($($arg:tt)*) => {{
++        let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
++        let s = (t / 1000) % 86_400;
++        eprintln!(
++            "{:02}:{:02}:{:02}.{:03} {}",
++            s / 3600,
++            s / 60 % 60,
++            s % 60,
++            t % 1000,
++            format_args!($($arg)*)
++        );
++    }};
++}
++
++pub const NAME: &str = "io.github.t4t5.Owly.Agent";
++pub const PATH: &str = "/io/github/t4t5/Owly/Agent";
++const IFACE: &str = "io.github.t4t5.Owly.Agent1";
++
++/// The TXT flags `owly receive` announces by default (MDNS-4).
++const FLAGS: u32 = 0x089;
++/// ASK-2: the receiver declines by itself after 15 s.
++const ASK_MS: i32 = 15_000;
++
++#[derive(clap::Args)]
++pub struct AgentArgs {
++    /// The name others see (default: the host name).
++    #[arg(long)]
++    name: Option<String>,
++    /// Where received files go (default: ~/Downloads).
++    #[arg(long)]
++    dir: Option<PathBuf>,
++}
++
++enum Cmd {
++    Start(u32),
++    Stop,
++    Answer(bool),
++    LeaseEnded(u64, String),
++    Event(ReceiverEvent),
++    /// owly-ask's exit code for a request: 0 accept, 1 decline, 2 no answer.
++    Asked(u64, i32),
++    Browse(u32),
++    StopBrowsing,
++    Found(Listed),
++    BrowseEnded,
++    Send(String, Vec<PathBuf>, tokio::sync::oneshot::Sender<Result<u64, String>>),
++    Cancel(u64),
++    Progress(u64, u64, u64),
++    Finished(u64, String),
++    /// Gives the radio back if nothing needs it any more.
++    IdleCheck,
++}
++
++/// After `StopBrowsing`, how long the link stays for the `Send` that
++/// usually follows (the share page closes, then the transfer engine sends).
++const SEND_GRACE: Duration = Duration::from_secs(15);
++
++/// A send the receiver accepted fails after this long without progress.
++const STALL: Duration = Duration::from_secs(30);
++
++/// How long a lease for browsing and sending lasts at most; it's given back
++/// as soon as nothing needs it.
++const SEND_LEASE_S: u32 = 600;
++/// owlyd's AWDL interface.
++const AWDL: &str = "awdl0";
++
++#[derive(Default)]
++struct Shared {
++    receiving: bool,
++    until: u64,
++    status: String,
++}
++
++struct Agent {
++    tx: mpsc::Sender<Cmd>,
++    shared: Arc<Mutex<Shared>>,
++}
++
++#[zbus::interface(name = "io.github.t4t5.Owly.Agent1")]
++impl Agent {
++    async fn start_receiving(&self, seconds: u32) -> zbus::fdo::Result<()> {
++        if seconds == 0 {
++            return Err(zbus::fdo::Error::InvalidArgs("seconds must be more than 0".into()));
++        }
++        self.cmd(Cmd::Start(seconds)).await
++    }
++
++    async fn stop_receiving(&self) -> zbus::fdo::Result<()> {
++        self.cmd(Cmd::Stop).await
++    }
++
++    async fn accept(&self) -> zbus::fdo::Result<()> {
++        self.cmd(Cmd::Answer(true)).await
++    }
++
++    async fn decline(&self) -> zbus::fdo::Result<()> {
++        self.cmd(Cmd::Answer(false)).await
++    }
++
++    async fn browse(&self, seconds: u32) -> zbus::fdo::Result<()> {
++        self.cmd(Cmd::Browse(seconds.clamp(5, 600))).await
++    }
++
++    async fn stop_browsing(&self) -> zbus::fdo::Result<()> {
++        self.cmd(Cmd::StopBrowsing).await
++    }
++
++    async fn send(&self, receiver: String, paths: Vec<String>) -> zbus::fdo::Result<u64> {
++        let (reply, answer) = tokio::sync::oneshot::channel();
++        let paths = paths.into_iter().map(PathBuf::from).collect();
++        self.cmd(Cmd::Send(receiver, paths, reply)).await?;
++        answer
++            .await
++            .map_err(|_| zbus::fdo::Error::Failed("the agent is stopping".into()))?
++            .map_err(zbus::fdo::Error::Failed)
++    }
++
++    async fn cancel_transfer(&self, id: u64) -> zbus::fdo::Result<()> {
++        self.cmd(Cmd::Cancel(id)).await
++    }
++
++    #[zbus(signal)]
++    async fn receiver_found(emitter: &SignalEmitter<'_>, id: &str, name: &str) -> zbus::Result<()>;
++
++    #[zbus(signal)]
++    async fn browsing_finished(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
++
++    #[zbus(signal)]
++    async fn transfer_progress(
++        emitter: &SignalEmitter<'_>,
++        id: u64,
++        sent: u64,
++        total: u64,
++    ) -> zbus::Result<()>;
++
++    #[zbus(signal)]
++    async fn transfer_finished(emitter: &SignalEmitter<'_>, id: u64, outcome: &str) -> zbus::Result<()>;
++
++    #[zbus(property)]
++    async fn receiving(&self) -> bool {
++        self.shared.lock().unwrap().receiving
++    }
++
++    #[zbus(property)]
++    async fn receiving_until(&self) -> u64 {
++        self.shared.lock().unwrap().until
++    }
++
++    #[zbus(property)]
++    async fn status(&self) -> String {
++        self.shared.lock().unwrap().status.clone()
++    }
++}
++
++impl Agent {
++    async fn cmd(&self, cmd: Cmd) -> zbus::fdo::Result<()> {
++        self.tx
++            .send(cmd)
++            .await
++            .map_err(|_| zbus::fdo::Error::Failed("the agent is stopping".into()))
++    }
++}
++
++/// One receiving session: the lease and what runs on it.
++struct Session {
++    lease: u64,
++    receiver: JoinHandle<()>,
++    forward: JoinHandle<()>,
++    _registration: Registration,
++}
++
++impl Session {
++    fn stop(self) {
++        self.receiver.abort();
++        self.forward.abort();
++    }
++}
++
++struct Pending {
++    request: Request,
++    /// The fallback notification's ID, 0 for none.
++    notification: u32,
++    /// Closes owly-ask's dialog, when it shows one.
++    dialog: Option<tokio::sync::oneshot::Sender<()>>,
++}
++
++struct Actor {
++    name: String,
++    dir: PathBuf,
++    state_dir: PathBuf,
++    tx: mpsc::Sender<Cmd>,
++    shared: Arc<Mutex<Shared>>,
++    iface: InterfaceRef<Agent>,
++    session_bus: zbus::Connection,
++    radio: Option<RadioProxy<'static>>,
++    owlyd_bus: Option<String>,
++    session: Option<Session>,
++    pending: Option<Pending>,
++    /// Who sent what, by transfer, for the notification afterwards.
++    senders: HashMap<u64, String>,
++    /// The link for browsing and sending, while something needs it.
++    link: Option<SendLink>,
++    browse: Option<JoinHandle<()>>,
++    found: HashMap<String, Listed>,
++    transfers: HashMap<u64, JoinHandle<()>>,
++    next_transfer: u64,
++}
++
++/// What browsing and sending run on: the AWDL link, our own lease of it
++/// when receiving doesn't hold one.
++struct SendLink {
++    own_lease: Option<u64>,
++    lease: Arc<Lease>,
++    iface: Arc<Interface>,
++    sender: Arc<Sender>,
++}
++
++/// `owly agent`.
++pub async fn run(bus: Option<&str>, args: AgentArgs) -> Result<ExitCode, String> {
++    // rustls needs a crypto provider chosen; ring is owly-cli's.
++    let _ = rustls::crypto::ring::default_provider().install_default();
++    let home = std::env::var_os("HOME")
++        .map(PathBuf::from)
++        .ok_or("no HOME")?;
++    let name = match args.name {
++        Some(n) => n,
++        None => nix::unistd::gethostname()
++            .map_err(|e| e.to_string())?
++            .to_string_lossy()
++            .into_owned(),
++    };
++    let dir = args.dir.unwrap_or_else(|| home.join("Downloads"));
++    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
++    let state_dir = std::env::var_os("XDG_STATE_HOME")
++        .map(PathBuf::from)
++        .unwrap_or_else(|| home.join(".local/state"))
++        .join("owly");
++
++    let (tx, rx) = mpsc::channel(32);
++    let shared = Arc::new(Mutex::new(Shared {
++        status: "off".into(),
++        ..Default::default()
++    }));
++    let session_bus = zbus::Connection::session()
++        .await
++        .map_err(|e| format!("the session bus: {e}"))?;
++    session_bus
++        .object_server()
++        .at(
++            PATH,
++            Agent {
++                tx: tx.clone(),
++                shared: shared.clone(),
++            },
++        )
++        .await
++        .map_err(|e| e.to_string())?;
++    session_bus
++        .request_name(NAME)
++        .await
++        .map_err(|e| format!("taking {NAME}: {e}"))?;
++    let iface = session_bus
++        .object_server()
++        .interface::<_, Agent>(PATH)
++        .await
++        .map_err(|e| e.to_string())?;
++    say!("AirDrop agent as {name:?}, saving to {}", dir.display());
++
++    let actor = Actor {
++        name,
++        dir,
++        state_dir,
++        tx,
++        shared,
++        iface,
++        session_bus,
++        radio: None,
++        owlyd_bus: bus.map(String::from),
++        session: None,
++        pending: None,
++        senders: HashMap::new(),
++        link: None,
++        browse: None,
++        found: HashMap::new(),
++        transfers: HashMap::new(),
++        next_transfer: 1,
++    };
++    actor.run(rx).await;
++    Ok(ExitCode::SUCCESS)
++}
++
++impl Actor {
++    async fn run(mut self, mut rx: mpsc::Receiver<Cmd>) {
++        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
++            .expect("a SIGTERM handler");
++        loop {
++            let cmd = tokio::select! {
++                cmd = rx.recv() => cmd,
++                _ = term.recv() => None,
++                _ = tokio::signal::ctrl_c() => None,
++            };
++            match cmd {
++                None => break,
++                Some(Cmd::Start(seconds)) => self.start(seconds).await,
++                Some(Cmd::Stop) => self.stop("stopped").await,
++                Some(Cmd::Answer(yes)) => self.answer(yes).await,
++                Some(Cmd::LeaseEnded(lease, reason)) => {
++                    if self.link.as_ref().is_some_and(|l| l.own_lease == Some(lease)) {
++                        say!("the radio for sending went down: {reason}");
++                        self.drop_link().await;
++                    }
++                    if self.session.as_ref().is_some_and(|s| s.lease == lease) {
++                        say!("the radio went down: {reason}");
++                        self.end_session().await;
++                        self.set(false, 0, "off").await;
++                    }
++                }
++                Some(Cmd::Event(e)) => self.event(e).await,
++                Some(Cmd::Browse(seconds)) => self.browse(seconds).await,
++                Some(Cmd::StopBrowsing) => {
++                    if let Some(b) = self.browse.take() {
++                        b.abort();
++                    }
++                    let tx = self.tx.clone();
++                    tokio::spawn(async move {
++                        tokio::time::sleep(SEND_GRACE).await;
++                        let _ = tx.send(Cmd::IdleCheck).await;
++                    });
++                }
++                Some(Cmd::IdleCheck) => self.release_if_idle().await,
++                Some(Cmd::Found(r)) => {
++                    // One receiver can turn up twice: by mDNS (its service
++                    // instance, the port and flags it announces) and as an
++                    // AWDL peer (its MAC, port 8770, flags guessed). Both have
++                    // its link-local address, which is the ID here; mDNS's
++                    // details win (2026-11-19: the iPhone was listed twice and
++                    // only one entry worked).
++                    let id = r.addr.ip().to_string();
++                    let by_mdns = !r.instance.contains(':');
++                    match self.found.get(&id) {
++                        Some(known) => {
++                            if by_mdns && known.instance.contains(':') {
++                                say!("{:?} also by mDNS ({}, port {})", r.name, r.instance, r.addr.port());
++                                self.found.insert(id, r);
++                            }
++                        }
++                        None => {
++                            say!("found {:?} ({}, port {})", r.name, r.instance, r.addr.port());
++                            let _ = Agent::receiver_found(self.iface.signal_emitter(), &id, &r.name).await;
++                            self.found.insert(id, r);
++                        }
++                    }
++                }
++                Some(Cmd::BrowseEnded) => {
++                    self.browse = None;
++                    let _ = Agent::browsing_finished(self.iface.signal_emitter()).await;
++                }
++                Some(Cmd::Send(id, paths, reply)) => {
++                    let _ = reply.send(self.send(&id, paths).await);
++                }
++                Some(Cmd::Cancel(id)) => {
++                    if let Some(t) = self.transfers.remove(&id) {
++                        t.abort();
++                        say!("transfer {id} canceled");
++                        let _ = Agent::transfer_finished(self.iface.signal_emitter(), id, "canceled")
++                            .await;
++                        self.release_if_idle().await;
++                    }
++                }
++                Some(Cmd::Progress(id, sent, total)) => {
++                    let _ = Agent::transfer_progress(self.iface.signal_emitter(), id, sent, total).await;
++                }
++                Some(Cmd::Finished(id, outcome)) => {
++                    if self.transfers.remove(&id).is_some() {
++                        say!("transfer {id}: {outcome}");
++                        let _ = Agent::transfer_finished(self.iface.signal_emitter(), id, &outcome)
++                            .await;
++                        self.release_if_idle().await;
++                    }
++                }
++                Some(Cmd::Asked(id, code)) => {
++                    if self.pending.as_ref().is_some_and(|p| p.request.id == id) {
++                        match code {
++                            0 => self.answer(true).await,
++                            1 | 2 => self.answer(false).await,
++                            other => {
++                                say!("owly-ask failed ({other}); asking in a notification");
++                                self.ask_by_notification().await;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        self.stop("the agent stopped").await;
++        self.drop_link().await;
++    }
++
++    /// The link for browsing and sending: receiving's, or a lease of our own.
++    async fn ensure_link(&mut self) -> Result<(), String> {
++        if self.link.is_some() {
++            return Ok(());
++        }
++        let own_lease = if self.session.is_some() {
++            None
++        } else {
++            let radio = self.radio().await?;
++            let (lease, _) = radio
++                .acquire(SEND_LEASE_S)
++                .await
++                .map_err(|e| api::api_error(&e).map_or(e.to_string(), |(_, say)| say))?;
++            Some(lease)
++        };
++        let made = async {
++            let lease = Lease::find(self.owlyd_bus.as_deref(), AWDL).await?;
++            let iface = wait_for(&lease.link.interface).await?;
++            let id = random_service_id().map_err(|e| e.to_string())?;
++            let sender =
++                Sender::new(psender::Config::new(self.name.clone(), id)).map_err(|e| e.to_string())?;
++            Ok::<_, String>((lease, iface, sender))
++        }
++        .await;
++        match made {
++            Ok((lease, iface, sender)) => {
++                self.link = Some(SendLink {
++                    own_lease,
++                    lease: Arc::new(lease),
++                    iface: Arc::new(iface),
++                    sender: Arc::new(sender),
++                });
++                Ok(())
++            }
++            Err(e) => {
++                if let (Some(lease), Some(radio)) = (own_lease, &self.radio) {
++                    let _ = radio.release(lease).await;
++                }
++                Err(e)
++            }
++        }
++    }
++
++    /// Stops browsing and transfers and gives back our own lease.
++    async fn drop_link(&mut self) {
++        if let Some(b) = self.browse.take() {
++            b.abort();
++        }
++        for (id, t) in self.transfers.drain() {
++            t.abort();
++            let _ = Agent::transfer_finished(self.iface.signal_emitter(), id, "failed: the radio went down")
++                .await;
++        }
++        if let Some(l) = self.link.take()
++            && let (Some(lease), Some(radio)) = (l.own_lease, &self.radio)
++        {
++            let _ = radio.release(lease).await;
++        }
++    }
++
++    async fn release_if_idle(&mut self) {
++        if self.browse.is_none() && self.transfers.is_empty() {
++            if let Some(l) = self.link.take()
++                && let (Some(lease), Some(radio)) = (l.own_lease, &self.radio)
++            {
++                say!("giving the radio back");
++                let _ = radio.release(lease).await;
++            }
++        }
++    }
++
++    async fn browse(&mut self, seconds: u32) {
++        if let Some(b) = self.browse.take() {
++            b.abort();
++        }
++        self.found.clear();
++        if let Err(e) = self.ensure_link().await {
++            say!("can't browse: {e}");
++            let _ = Agent::browsing_finished(self.iface.signal_emitter()).await;
++            return;
++        }
++        let link = self.link.as_ref().expect("a link");
++        let (lease, iface, sender) = (link.lease.clone(), link.iface.clone(), link.sender.clone());
++        let tx = self.tx.clone();
++        say!("browsing for {seconds} s");
++        self.browse = Some(tokio::spawn(async move {
++            // BLE-1: wakes Apple devices' AirDrop.
++            let _advert = advertise(false).await;
++            let limit = Duration::from_secs(u64::from(seconds));
++            let deadline = tokio::time::Instant::now() + limit;
++            let (by_mdns, by_peers) = (tx.clone(), tx.clone());
++            let (m, ()) = tokio::join!(
++                browse_receivers(&iface, &sender, limit, |r| {
++                    let _ = by_mdns.try_send(Cmd::Found(r.clone()));
++                    false
++                }),
++                discover_peers(&iface, &sender, &lease, deadline, |r| {
++                    let _ = by_peers.try_send(Cmd::Found(r));
++                    false
++                })
++            );
++            if let Err(e) = m {
++                say!("not browsing mDNS: {e}");
++            }
++            let _ = tx.send(Cmd::BrowseEnded).await;
++        }));
++    }
++
++    async fn send(&mut self, receiver: &str, paths: Vec<PathBuf>) -> Result<u64, String> {
++        let target = self
++            .found
++            .get(receiver)
++            .cloned()
++            .ok_or_else(|| format!("no receiver {receiver:?} found"))?;
++        if paths.is_empty() {
++            return Err("nothing to send".into());
++        }
++        let paths = paths
++            .iter()
++            .map(std::path::absolute)
++            .collect::<Result<Vec<_>, _>>()
++            .map_err(|e| e.to_string())?;
++        self.ensure_link().await?;
++        let sender = self.link.as_ref().expect("a link").sender.clone();
++        let id = self.next_transfer;
++        self.next_transfer += 1;
++        let tx = self.tx.clone();
++        say!("transfer {id}: {} file(s) to {:?}", paths.len(), target.name);
++        let task = tokio::spawn(async move {
++            // BLE-1 for the whole send, as `owly send` does: browsing's advert
++            // ends when the share page closes, and a Mac found by mDNS two
++            // seconds earlier then no longer took the connection (2026-11-19,
++            // "timed out" after CONNECT_TIMEOUT).
++            let _advert = advertise(false).await;
++            let (events, mut updates) = mpsc::unbounded_channel();
++            let progress = tx.clone();
++            // Forwards progress; ends when the send does, or when it has been
++            // accepted and then makes no progress for STALL (the link went
++            // quiet: give the radio back rather than hold it for the lease).
++            let watch = async move {
++                let mut accepted = false;
++                loop {
++                    let next = if accepted {
++                        match tokio::time::timeout(STALL, updates.recv()).await {
++                            Ok(e) => e,
++                            Err(_) => return true,
++                        }
++                    } else {
++                        updates.recv().await
++                    };
++                    match next {
++                        None => return false,
++                        Some(Event::Accepted) => {
++                            say!("transfer {id}: accepted");
++                            accepted = true;
++                        }
++                        Some(Event::Progress(p)) => {
++                            let _ = progress.send(Cmd::Progress(id, p.sent, p.total)).await;
++                        }
++                    }
++                }
++            };
++            let payload = Payload::Files(paths);
++            let send = sender.send(target.addr, &payload, target.flags, Some(events));
++            tokio::pin!(send, watch);
++            let mut stalled = false;
++            let outcome = loop {
++                tokio::select! {
++                    outcome = &mut send => break outcome,
++                    s = &mut watch, if !stalled => {
++                        if s {
++                            break Ok(Outcome::Failed(format!("no progress for {} s", STALL.as_secs())));
++                        }
++                        // The events ended before the send did: wait for it.
++                        stalled = true;
++                    }
++                }
++            };
++            let outcome = match outcome {
++                Ok(Outcome::Delivered) => "delivered".to_string(),
++                Ok(Outcome::Declined) => "declined".to_string(),
++                Ok(Outcome::Failed(reason)) => format!("failed: {reason}"),
++                Err(e) => format!("failed: {e}"),
++            };
++            let _ = tx.send(Cmd::Finished(id, outcome)).await;
++        });
++        self.transfers.insert(id, task);
++        Ok(id)
++    }
++
++    async fn radio(&mut self) -> Result<RadioProxy<'static>, String> {
++        if let Some(r) = &self.radio {
++            return Ok(r.clone());
++        }
++        let conn = api::connect(self.owlyd_bus.as_deref())
++            .await
++            .map_err(|e| format!("owlyd can't be reached ({e})"))?;
++        let radio = api::radio(&conn).await.map_err(|e| e.to_string())?;
++        // The lease ends at its time, or when the radio fails: either way
++        // owlyd says idle for it.
++        let mut states = radio
++            .receive_radio_state()
++            .await
++            .map_err(|e| e.to_string())?;
++        let tx = self.tx.clone();
++        tokio::spawn(async move {
++            while let Some(s) = states.next().await {
++                if let Ok(a) = s.args()
++                    && a.state == "idle"
++                {
++                    let _ = tx.send(Cmd::LeaseEnded(a.lease, a.reason.to_string())).await;
++                }
++            }
++        });
++        self.radio = Some(radio.clone());
++        Ok(radio)
++    }
++
++    async fn start(&mut self, seconds: u32) {
++        // Again while on: a new lease for the full time. owlyd lends one
++        // lease at a time: browsing and sending give theirs back first.
++        self.end_session().await;
++        if self.link.as_ref().is_some_and(|l| l.own_lease.is_some()) {
++            self.drop_link().await;
++        }
++        self.set(false, 0, "starting").await;
++        match self.open(seconds).await {
++            Ok(session) => {
++                self.session = Some(session);
++                let until = SystemTime::now()
++                    .duration_since(UNIX_EPOCH)
++                    .map_or(0, |d| d.as_secs())
++                    + u64::from(seconds);
++                self.set(true, until, "receiving").await;
++            }
++            Err(e) => {
++                say!("can't receive: {e}");
++                self.set(false, 0, &format!("error: {e}")).await;
++            }
++        }
++    }
++
++    async fn open(&mut self, seconds: u32) -> Result<Session, String> {
++        let radio = self.radio().await?;
++        let (lease, link) = radio
++            .acquire(seconds)
++            .await
++            .map_err(|e| api::api_error(&e).map_or(e.to_string(), |(_, say)| say))?;
++        let opened = async {
++            let link = LinkInfo::from_dict(&link).ok_or("owlyd gave no link")?;
++            let iface = wait_for(&link.interface).await?;
++            self.receive(&iface, burst(link.announce))
++                .await
++                .map_err(|e| e.to_string())
++        }
++        .await;
++        match opened {
++            Ok((receiver, forward, registration)) => Ok(Session {
++                lease,
++                receiver,
++                forward,
++                _registration: registration,
++            }),
++            Err(e) => {
++                let _ = radio.release(lease).await;
++                Err(e)
++            }
++        }
++    }
++
++    async fn receive(
++        &self,
++        iface: &Interface,
++        burst: Option<owly_airdrop::proto::mdns::Burst>,
++    ) -> io::Result<(JoinHandle<()>, JoinHandle<()>, Registration)> {
++        let identity = Identity::load_or_generate(&self.state_dir)?;
++        let mut config = Config::new(self.name.clone());
++        config.model_name = "Linux".into();
++        let addr = SocketAddrV6::new(iface.addr, RECEIVE_PORT, 0, iface.index);
++        let (receiver, mut events) =
++            Receiver::bind(addr, &identity, Options::new(config, self.dir.clone())).await?;
++        let receiver = tokio::spawn(receiver.run());
++        let service_id = random_service_id()?;
++        let service = Service {
++            instance: service_id.clone(),
++            host: format!("owly-{service_id}"),
++            port: RECEIVE_PORT,
++            addr: iface.addr,
++            flags: FLAGS,
++        };
++        let registration = Mdns::new(iface.index)
++            .with_burst(burst)
++            .register(service)
++            .await?;
++        let tx = self.tx.clone();
++        let forward = tokio::spawn(async move {
++            while let Some(e) = events.recv().await {
++                if tx.send(Cmd::Event(e)).await.is_err() {
++                    break;
++                }
++            }
++        });
++        say!("receiving as {:?} ({service_id}) on [{}]:{RECEIVE_PORT}", self.name, iface.addr);
++        Ok((receiver, forward, registration))
++    }
++
++    async fn end_session(&mut self) {
++        if let Some(p) = self.pending.take() {
++            if let Some(close) = p.dialog {
++                let _ = close.send(());
++            }
++            p.request.decline();
++            self.close(p.notification).await;
++        }
++        if let Some(s) = self.session.take() {
++            let lease = s.lease;
++            s.stop();
++            if let Some(radio) = &self.radio {
++                // Already gone when the lease ended by itself.
++                let _ = radio.release(lease).await;
++            }
++        }
++    }
++
++    async fn stop(&mut self, why: &str) {
++        if self.session.is_some() {
++            say!("{why}");
++        }
++        self.end_session().await;
++        self.set(false, 0, "off").await;
++    }
++
++    async fn event(&mut self, event: ReceiverEvent) {
++        match event {
++            ReceiverEvent::Discovered { peer, .. } => say!("seen by {peer}"),
++            ReceiverEvent::Request(request) => {
++                if self.pending.is_some() {
++                    // One question at a time; the sender can try again.
++                    request.decline();
++                    return;
++                }
++                // SEC-4: everything here is the sender's; shown as text only.
++                let who = request.ask.sender_computer_name.clone();
++                let what = describe(&request.ask.offer);
++                say!("{who:?} wants to send {what}");
++                self.senders.insert(request.id, who.clone());
++                let id = request.id;
++                self.pending = Some(Pending {
++                    request,
++                    notification: 0,
++                    dialog: None,
++                });
++                // A system dialog with Decline and Accept (owly-ask), like the
++                // Bluetooth file prompt; a notification where there's none.
++                match self.ask_by_dialog(id, &format!("{who} wants to AirDrop"), &what) {
++                    Ok(close) => {
++                        if let Some(p) = &mut self.pending {
++                            p.dialog = Some(close);
++                        }
++                    }
++                    Err(e) => {
++                        say!("no dialog ({e}); asking in a notification");
++                        self.ask_by_notification().await;
++                    }
++                }
++            }
++            ReceiverEvent::Withdrawn { id } => {
++                if self.pending.as_ref().is_some_and(|p| p.request.id == id) {
++                    let p = self.pending.take().expect("pending");
++                    self.dismiss(p).await;
++                }
++                say!("request {id} withdrawn or timed out");
++            }
++            ReceiverEvent::Urls { id, urls } => {
++                // SEC-4: shown, never opened.
++                let who = self.senders.remove(&id).unwrap_or_default();
++                self.notify(&format!("Link from {who}"), &urls.join("\n"), &[], -1)
++                    .await;
++            }
++            ReceiverEvent::Received { id, paths } => {
++                let who = self.senders.remove(&id).unwrap_or_default();
++                let names: Vec<String> = paths
++                    .iter()
++                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
++                    .collect();
++                say!("received from {who:?}: {}", names.join(", "));
++                self.notify(
++                    &format!("Received from {who}"),
++                    &format!("{} in Downloads", names.join(", ")),
++                    &[],
++                    -1,
++                )
++                .await;
++            }
++            ReceiverEvent::Failed { id, reason } => {
++                let who = self.senders.remove(&id).unwrap_or_default();
++                say!("transfer from {who:?} failed: {reason}");
++                self.notify(&format!("AirDrop from {who} failed"), &reason, &[], -1)
++                    .await;
++            }
++        }
++    }
++
++    async fn answer(&mut self, yes: bool) {
++        let Some(p) = self.pending.take() else { return };
++        say!("{}", if yes { "accepted" } else { "declined" });
++        let Pending {
++            request,
++            notification,
++            dialog,
++        } = p;
++        if yes {
++            request.accept();
++        } else {
++            request.decline();
++        }
++        if let Some(close) = dialog {
++            let _ = close.send(());
++        }
++        self.close(notification).await;
++    }
++
++    /// Starts owly-ask for request `id`; its answer comes back as
++    /// `Cmd::Asked`. The returned sender closes the dialog early.
++    fn ask_by_dialog(
++        &self,
++        id: u64,
++        title: &str,
++        description: &str,
++    ) -> io::Result<tokio::sync::oneshot::Sender<()>> {
++        let mut child = tokio::process::Command::new("owly-ask")
++            .arg(title)
++            .arg(description)
++            .arg((ASK_MS / 1000).to_string())
++            .stdin(std::process::Stdio::null())
++            .stdout(std::process::Stdio::null())
++            .kill_on_drop(true)
++            .spawn()?;
++        let (close, closed) = tokio::sync::oneshot::channel::<()>();
++        let tx = self.tx.clone();
++        tokio::spawn(async move {
++            tokio::select! {
++                status = child.wait() => {
++                    let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
++                    let _ = tx.send(Cmd::Asked(id, code)).await;
++                }
++                // Answered elsewhere, withdrawn, or the session ended.
++                _ = closed => { let _ = child.kill().await; }
++            }
++        });
++        Ok(close)
++    }
++
++    /// The fallback: a notification. Lipstick runs its default action when
++    /// it's tapped (2026-11-19: a tap only dismissed it without one); the
++    /// buttons show only once it's expanded. Not answering declines: the
++    /// receiver gives up after 15 s (ASK-2).
++    async fn ask_by_notification(&mut self) {
++        let Some(p) = &self.pending else { return };
++        let who = p.request.ask.sender_computer_name.clone();
++        let what = describe(&p.request.ask.offer);
++        let id = self
++            .notify(
++                &format!("{who} wants to AirDrop"),
++                &format!("{what}. Tap to accept."),
++                &[
++                    ("default", "", "Accept"),
++                    ("accept", "Accept", "Accept"),
++                    ("decline", "Decline", "Decline"),
++                ],
++                ASK_MS,
++            )
++            .await;
++        if let Some(p) = &mut self.pending {
++            p.notification = id;
++        }
++    }
++
++    /// Takes a request off screen without answering it.
++    async fn dismiss(&self, p: Pending) {
++        if let Some(close) = p.dialog {
++            let _ = close.send(());
++        }
++        self.close(p.notification).await;
++    }
++
++    async fn set(&self, receiving: bool, until: u64, status: &str) {
++        {
++            let mut s = self.shared.lock().unwrap();
++            s.receiving = receiving;
++            s.until = until;
++            s.status = status.into();
++        }
++        let emitter = self.iface.signal_emitter();
++        let agent = self.iface.get().await;
++        let _ = agent.receiving_changed(emitter).await;
++        let _ = agent.receiving_until_changed(emitter).await;
++        let _ = agent.status_changed(emitter).await;
++    }
++
++    /// A notification through org.freedesktop.Notifications. Buttons are
++    /// lipstick remote actions (`x-nemo-remote-action-<key>`) calling the
++    /// agent's methods without arguments, which also works where only the
++    /// standard part of the API is honoured... as far as the buttons show.
++    async fn notify(
++        &self,
++        summary: &str,
++        body: &str,
++        actions: &[(&str, &str, &str)],
++        timeout_ms: i32,
++    ) -> u32 {
++        let mut list: Vec<&str> = Vec::new();
++        let mut hints: HashMap<String, Value<'_>> = HashMap::new();
++        let remote: Vec<(String, String)> = actions
++            .iter()
++            .map(|(key, _, method)| {
++                (
++                    format!("x-nemo-remote-action-{key}"),
++                    format!("{NAME} {PATH} {IFACE} {method}"),
++                )
++            })
++            .collect();
++        for (key, label, _) in actions {
++            list.push(key);
++            list.push(label);
++        }
++        for (k, v) in &remote {
++            hints.insert(k.clone(), Value::from(v.as_str()));
++        }
++        hints.insert("x-nemo-preview-summary".into(), Value::from(summary));
++        hints.insert("x-nemo-preview-body".into(), Value::from(body));
++        hints.insert("urgency".into(), Value::U8(if actions.is_empty() { 1 } else { 2 }));
++        let reply = self
++            .session_bus
++            .call_method(
++                Some("org.freedesktop.Notifications"),
++                "/org/freedesktop/Notifications",
++                Some("org.freedesktop.Notifications"),
++                "Notify",
++                &(
++                    "AirDrop",
++                    0u32,
++                    "icon-lock-transfer",
++                    summary,
++                    body,
++                    list,
++                    hints,
++                    timeout_ms,
++                ),
++            )
++            .await;
++        match reply.and_then(|m| m.body().deserialize::<u32>()) {
++            Ok(id) => id,
++            Err(e) => {
++                say!("notification: {e}");
++                0
++            }
++        }
++    }
++
++    async fn close(&self, id: u32) {
++        if id == 0 {
++            return;
++        }
++        let _ = self
++            .session_bus
++            .call_method(
++                Some("org.freedesktop.Notifications"),
++                "/org/freedesktop/Notifications",
++                Some("org.freedesktop.Notifications"),
++                "CloseNotification",
++                &(id,),
++            )
++            .await;
++    }
++}
++
++/// The interface once it has its link-local address (DAD takes a moment).
++async fn wait_for(name: &str) -> Result<Interface, String> {
++    let mut last = String::new();
++    for _ in 0..40 {
++        match Interface::lookup(name) {
++            Ok(i) => return Ok(i),
++            Err(e) => last = e.to_string(),
++        }
++        tokio::time::sleep(Duration::from_millis(250)).await;
++    }
++    Err(last)
++}
++
++/// "IMG_1.jpg (3.4 MB)", or "3 files (5.1 MB)", or the links.
++fn describe(offer: &Offer) -> String {
++    match offer {
++        Offer::Files(files) => {
++            let total: u64 = files.iter().filter_map(|f| f.size).sum();
++            let size = if total > 0 {
++                format!(" ({})", human(total))
++            } else {
++                String::new()
++            };
++            match files.as_slice() {
++                [one] => format!("{}{size}", one.name),
++                many => format!("{} files{size}", many.len()),
++            }
++        }
++        Offer::Urls(urls) => match urls.as_slice() {
++            [one] => one.clone(),
++            many => format!("{} links", many.len()),
++        },
++    }
++}
++
++fn human(bytes: u64) -> String {
++    match bytes {
++        b if b >= 1_000_000_000 => format!("{:.1} GB", b as f64 / 1e9),
++        b if b >= 1_000_000 => format!("{:.1} MB", b as f64 / 1e6),
++        b if b >= 1_000 => format!("{} kB", b / 1000),
++        b => format!("{b} bytes"),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use owly_airdrop::proto::messages::AskFile;
++
++    fn file(name: &str, size: Option<u64>) -> AskFile {
++        AskFile {
++            name: name.into(),
++            file_type: "public.jpeg".into(),
++            size,
++            bom_path: format!("./{name}"),
++            is_directory: false,
++        }
++    }
++
++    #[test]
++    fn a_request_reads_as_one_line() {
++        let one = Offer::Files(vec![file("IMG_8623.jpg", Some(3_415_738))]);
++        assert_eq!(describe(&one), "IMG_8623.jpg (3.4 MB)");
++        let two = Offer::Files(vec![file("a.png", Some(745_956)), file("b.txt", None)]);
++        assert_eq!(describe(&two), "2 files (745 kB)");
++        let link = Offer::Urls(vec!["https://example.org/".into()]);
++        assert_eq!(describe(&link), "https://example.org/");
++    }
++}
+diff --git a/crates/owly-cli/src/airdrop.rs b/crates/owly-cli/src/airdrop.rs
+index e36ee90..e3b0960 100644
+--- a/crates/owly-cli/src/airdrop.rs
++++ b/crates/owly-cli/src/airdrop.rs
+@@ -38,7 +38,7 @@ const AIRDROP_PORT: u16 = 8770;
+ /// Where we receive: the port omdrop's firewall rule opens on `awdl0`
+ /// (docs/implementation.md, NET-4). A host firewall that blocks the
+ /// port is the first reason a phone never lists us.
+-const RECEIVE_PORT: u16 = 8771;
++pub(crate) const RECEIVE_PORT: u16 = 8771;
+ 
+ /// Where and as whom: the flags every AirDrop command takes.
+ #[derive(clap::Args)]
+@@ -278,15 +278,15 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
+     })
+ }
+ 
+-struct Interface {
+-    name: String,
+-    index: u32,
+-    addr: Ipv6Addr,
++pub(crate) struct Interface {
++    pub(crate) name: String,
++    pub(crate) index: u32,
++    pub(crate) addr: Ipv6Addr,
+ }
+ 
+ impl Interface {
+     /// The interface's index and IPv6 link-local address (NET-1, NET-2).
+-    fn lookup(name: &str) -> io::Result<Self> {
++    pub(crate) fn lookup(name: &str) -> io::Result<Self> {
+         let index = nix::net::if_::if_nametoindex(name)
+             .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
+         let addr = nix::ifaddrs::getifaddrs()?
+@@ -303,16 +303,16 @@ impl Interface {
+ }
+ 
+ /// owlyd's lease on the interface we're on, when there's one.
+-struct Lease {
++pub(crate) struct Lease {
+     radio: RadioProxy<'static>,
+-    link: LinkInfo,
++    pub(crate) link: LinkInfo,
+ }
+ 
+ impl Lease {
+     /// Why there's none when owlyd can't be reached, holds no lease, or
+     /// leases another interface: on a link no Owly radio set up, such as
+     /// the veth harness, or from an owlyd older than this owly.
+-    async fn find(bus: Option<&str>, iface: &str) -> Result<Lease, String> {
++    pub(crate) async fn find(bus: Option<&str>, iface: &str) -> Result<Lease, String> {
+         let conn = api::connect(bus)
+             .await
+             .map_err(|e| format!("owlyd can't be reached ({e})"))?;
+@@ -341,7 +341,7 @@ impl Lease {
+ }
+ 
+ /// The burst the radio asks receivers to announce in (MDNS-7).
+-fn burst(announce: Option<Announce>) -> Option<mdns::Burst> {
++pub(crate) fn burst(announce: Option<Announce>) -> Option<mdns::Burst> {
+     let a = announce?;
+     eprintln!(
+         "announcing {} times {} ms apart, every {} s, as the radio asks",
+@@ -364,7 +364,7 @@ fn parse_flags(text: &str) -> Result<u32, String> {
+     .map_err(|e| format!("{text}: {e}"))
+ }
+ 
+-fn random_service_id() -> io::Result<String> {
++pub(crate) fn random_service_id() -> io::Result<String> {
+     let mut bytes = [0; 6];
+     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+     Ok(mdns::service_id(bytes))
+@@ -384,7 +384,7 @@ fn parse_mac(text: &str) -> io::Result<MacAddr> {
+ 
+ /// BLE-1: the advert that makes Apple receivers turn on AirDrop. Without
+ /// Bluetooth, sending still works to receivers that are already listening.
+-async fn advertise(skip: bool) -> Option<Registration> {
++pub(crate) async fn advertise(skip: bool) -> Option<Registration> {
+     if skip {
+         return None;
+     }
+@@ -520,7 +520,12 @@ async fn knock_peers(
+ 
+ /// `/Discover` at each of the lease's AWDL peers until `deadline`, handing
+ /// each one that answers to `on_listed` once, until it says to stop.
+-async fn discover_peers(
++/// DISC-5 knocks on a peer that didn't answer: first again after this, then
++/// twice as long each time, up to `KNOCK_MAX`.
++const KNOCK_FIRST: Duration = Duration::from_secs(2);
++const KNOCK_MAX: Duration = Duration::from_secs(30);
++
++pub(crate) async fn discover_peers(
+     iface: &Interface,
+     sender: &Sender,
+     lease: &Lease,
+@@ -529,11 +534,21 @@ async fn discover_peers(
+ ) {
+     let mut tried = std::collections::HashSet::new();
+     let mut answered = std::collections::HashSet::new();
++    // When to knock on each silent or refusing peer again, and how long it
++    // waits after that: doubling from 2 s to 30 s. Knocking every 0.5 s
++    // meant hundreds of TLS connects a browse to a Mac with AirDrop off,
++    // around when a MacBook's Wi-Fi died (2026-11-19).
++    let mut next: std::collections::HashMap<MacAddr, (tokio::time::Instant, Duration)> =
++        std::collections::HashMap::new();
+     while tokio::time::Instant::now() < deadline {
+         for mac in lease.peers().await {
+             if answered.contains(&mac) {
+                 continue;
+             }
++            let now = tokio::time::Instant::now();
++            if next.get(&mac).is_some_and(|(at, _)| now < *at) {
++                continue;
++            }
+             if tried.insert(mac) {
+                 eprintln!("trying AWDL peer {mac}");
+             }
+@@ -545,6 +560,8 @@ async fn discover_peers(
+                 .min(Duration::from_secs(3));
+             let Ok(Ok(Some(receiver))) = tokio::time::timeout(wait, sender.discover(addr)).await
+             else {
++                let backoff = next.get(&mac).map_or(KNOCK_FIRST, |(_, d)| (*d * 2).min(KNOCK_MAX));
++                next.insert(mac, (tokio::time::Instant::now() + backoff, backoff));
+                 continue;
+             };
+             answered.insert(mac);
+@@ -592,17 +609,17 @@ fn no_peer(to: Option<&str>, others: &BTreeSet<String>) -> String {
+ }
+ 
+ #[derive(Debug, Clone)]
+-struct Listed {
+-    instance: String,
+-    name: String,
+-    addr: SocketAddrV6,
+-    flags: u32,
++pub(crate) struct Listed {
++    pub(crate) instance: String,
++    pub(crate) name: String,
++    pub(crate) addr: SocketAddrV6,
++    pub(crate) flags: u32,
+ }
+ 
+ /// BROWSING and DISCOVERING (§8.1): each resolved instance gets a
+ /// `/Discover`, and is listed only if it answers with a name (DISC-1).
+ /// Stops early when `on_listed` returns true.
+-async fn browse_receivers(
++pub(crate) async fn browse_receivers(
+     iface: &Interface,
+     sender: &Sender,
+     limit: Duration,
+diff --git a/crates/owly-cli/src/main.rs b/crates/owly-cli/src/main.rs
+index d2bcdd3..6f1ffb6 100644
+--- a/crates/owly-cli/src/main.rs
++++ b/crates/owly-cli/src/main.rs
+@@ -15,6 +15,7 @@
+ //! - `owly capture`: records an AWDL session for the capture corpus, on
+ //!   the monitor interface of the session that's up. Takes root.
+ 
++mod agent;
+ mod airdrop;
+ mod bluez;
+ mod capture;
+@@ -53,6 +54,8 @@ enum Command {
+     Send(airdrop::SendArgs),
+     /// List the receivers that answer /Discover.
+     Browse(airdrop::BrowseArgs),
++    /// AirDrop for the session: the D-Bus service the AirDrop toggle and share target use.
++    Agent(agent::AgentArgs),
+     /// Test this computer's Wi-Fi card with an iPhone, and write a report.
+     TestCard(test_card::Args),
+     /// Record an AWDL session with a phone for tests/captures (root).
+@@ -96,6 +99,7 @@ fn main() -> ExitCode {
+             Command::Receive(args) => airdrop::receive(bus, args).await,
+             Command::Send(args) => airdrop::send(bus, args).await,
+             Command::Browse(args) => airdrop::browse(bus, args).await,
++            Command::Agent(args) => agent::run(bus, args).await,
+             Command::TestCard(args) => test_card::run(bus, args).await,
+             Command::Capture(args) => capture::run(args).await,
+         }
+diff --git a/crates/owly-radio/src/lib.rs b/crates/owly-radio/src/lib.rs
+index 0c7e80e..471c17b 100644
+--- a/crates/owly-radio/src/lib.rs
++++ b/crates/owly-radio/src/lib.rs
+@@ -13,6 +13,7 @@ pub mod config;
+ pub mod fake;
+ pub mod injection;
+ pub mod journal;
++pub mod lilac;
+ pub mod native;
+ pub mod netlink;
+ pub mod nl80211;
+diff --git a/crates/owly-radio/src/lilac.rs b/crates/owly-radio/src/lilac.rs
+new file mode 100644
+index 0000000..02d0292
+--- /dev/null
++++ b/crates/owly-radio/src/lilac.rs
+@@ -0,0 +1,1035 @@
++//! The lilac backend: AWDL on the Qualcomm qcacld-3.0 Wi-Fi of a Sony Xperia
++//! XZ1 Compact ("lilac") running Sailfish OS, with the lilac test kernel's
++//! patches. That driver has no monitor injection, so this backend doesn't
++//! use one:
++//!
++//! - The station interface (`wlan0`) itself becomes an ad-hoc cell on AWDL's
++//!   BSSID, on the AWDL address, fixed to one social channel.
++//! - Frames go out through `NL80211_CMD_FRAME` on that interface: action
++//!   frames as usual, AWDL data frames because the test kernel lets them
++//!   through (`patch-cfg80211-awdl-data.py`, `patch-qcacld-awdl-data-tx.py`).
++//! - Action frames come in through `NL80211_CMD_REGISTER_FRAME`. Data frames
++//!   come in on a packet socket on the cell, as the firmware hands them up:
++//!   802.3, already stripped of their 802.11 header. They're given one back
++//!   before owly-awdl sees them.
++//! - The firmware passes a peer's data only once the peer exists in the
++//!   firmware, so a peer that turns valid gets one through the test
++//!   kernel's `lilac_peer` knob, and loses it when it goes.
++//!
++//! Wi-Fi (connman and wpa_supplicant) is stopped for the session and
++//! started again after. Settings come from the environment:
++//! `OWLY_LILAC_CHANNEL` (6, 44 or 149; 44 by default),
++//! `OWLY_LILAC_ADDR` (the AWDL address; a fixed test address by default),
++//! `OWLY_LILAC_IFACE` (`wlan0`), `OWLY_LILAC_VDEV` (the firmware vdev, 0) and
++//! `OWLY_LILAC_NO_CCK` (`1`: frames go with NL80211_ATTR_TX_NO_CCK_RATE, OFDM on test kernel tx18),
++//! `OWLY_AWDL_COUNTRY` (the Data Path State's country, such as `DE`; `X0` by default),
++//! `OWLY_AWDL_SOCIAL_MAP` (the Data Path State's social channel map in hex, such as `3`; the master channel's bit by default),
++//! `OWLY_LILAC_PEER_FLAGS` (hex flags for the firmware peer knob; default f, HT),
++//! `OWLY_LILAC_DATA_TX` (`packet`: data frames go as 802.3 frames on the packet socket, through the
++//! firmware's data path and rate control; test kernel tx20 sends unicast to firmware peers),
++//! `OWLY_LILAC_ANNOUNCE` (the mDNS burst: `shared`, the default, `fixed`, or
++//! `COUNT/INTERVAL_MS`, every 3 s).
++
++use std::collections::{HashSet, VecDeque};
++use std::io;
++use std::os::fd::{AsRawFd, OwnedFd};
++use std::process::Command;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use nix::sys::socket::{
++    AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, bind, recv, send,
++    socket,
++};
++use owly_awdl::channel::Channel;
++use owly_awdl::driver::{self, Air, Netif, Received, Running};
++use owly_awdl::frame::Frame;
++use owly_awdl::{Config, Ipv6Packet, MacAddr, Presence, RadioConstraints};
++use tokio::io::unix::AsyncFd;
++use tokio::sync::watch;
++
++use crate::native::{TAP_MTU, if_index, open_tap, packet_socket, register};
++use crate::netlink::{self, Attrs, Genl};
++use crate::nl80211::{Kind, Nl80211};
++use crate::quirks::Mode;
++use crate::radio::{
++    Announce, Backend, Capabilities, Error, Link, LinkState, PeerInfo, Status,
++};
++use crate::rtnl::Rtnl;
++use crate::rundir::{RUN_DIR, RunDir};
++
++/// The interface AWDL's data path runs on.
++pub const AWDL_IFACE: &str = "awdl0";
++/// AWDL's BSSID (AWDL-1).
++pub const BSSID: MacAddr = MacAddr([0x00, 0x25, 0x00, 0xff, 0x94, 0x73]);
++/// The address the earlier lilac tests used: locally administered, unicast.
++pub const TEST_ADDR: MacAddr = MacAddr([0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
++
++/// The routing table and rule priority for awdl0. Sailfish on this phone
++/// runs Android's policy routing: its rules end in "from all unreachable"
++/// and the kernel files each interface's link-local route in a table no
++/// rule reaches, so TCP to `fe80::...%awdl0` was refused before a SYN went
++/// out (lilac run 38c). awdl0 gets a rule and a table of its own.
++const ROUTE_TABLE: &str = "1999";
++const RULE_PREF: &str = "9000";
++const PEER_KNOB: &str = "/sys/module/wlan/parameters/lilac_peer";
++const PROMISC_KNOB: &str = "/sys/module/wlan/parameters/lilac_promisc";
++/// Create the firmware peer, associate it (as an HT peer: bit 3, test
++/// kernel tx17 and later; tx16 ignores the bit) and authorize it.
++const PEER_ADD: u32 = 15;
++/// What the run directory holds while a session is up: the station's own
++/// MAC, to give back after a crash.
++const MARKER: &str = "lilac-session";
++
++const CMD_REGISTER_FRAME: u8 = 58;
++const CMD_FRAME: u8 = 59;
++/// The firmware's verdict on a frame we sent: ATTR_FRAME, and ATTR_ACK if the receiver acknowledged it.
++const CMD_FRAME_TX_STATUS: u8 = 60;
++const ATTR_ACK: u16 = 92;
++const CMD_JOIN_IBSS: u8 = 43;
++const ATTR_IFINDEX: u16 = 3;
++const ATTR_MAC: u16 = 6;
++const ATTR_BEACON_INTERVAL: u16 = 12;
++const ATTR_WIPHY_FREQ: u16 = 38;
++const ATTR_FRAME: u16 = 51;
++/// Test kernel tx18 (patch-qcacld-awdl-ofdm.py) sends such frames at OFDM 6 Mbit/s.
++const ATTR_TX_NO_CCK_RATE: u16 = 135;
++const ATTR_SSID: u16 = 52;
++const ATTR_FREQ_FIXED: u16 = 60;
++const ATTR_FRAME_MATCH: u16 = 91;
++const ATTR_FRAME_TYPE: u16 = 101;
++const ATTR_RX_SIGNAL_DBM: u16 = 151;
++const ATTR_WIPHY_CHANNEL_TYPE: u16 = 39;
++const CHAN_HT20: u32 = 1;
++const ATTR_CHANNEL_WIDTH: u16 = 159;
++const ATTR_CENTER_FREQ1: u16 = 160;
++const CHAN_WIDTH_40: u32 = 2;
++const CHAN_WIDTH_80: u32 = 3;
++/// Management, action.
++const FRAME_TYPE_ACTION: u16 = 0x00d0;
++
++const LLC_SNAP: [u8; 8] = [0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00];
++const AWDL_DATA_HEAD: u16 = 0x0403;
++const ETHERTYPE_IPV6: u16 = 0x86dd;
++
++/// How the backend is set up.
++#[derive(Debug, Clone)]
++pub struct Settings {
++    pub iface: String,
++    pub channel: u8,
++    pub addr: MacAddr,
++    pub vdev: u32,
++    /// The receiver's mDNS announcement burst.
++    pub announce: Announce,
++    /// Cell width in MHz: 20 (default), 40 or 80 (5 GHz only). The Mac runs
++    /// AWDL on channel 44 at 80 MHz (lilac run 46).
++    pub width: u32,
++    pub run_dir: RunDir,
++}
++
++impl Settings {
++    /// From the environment, with the defaults above.
++    pub fn from_env(run_dir: RunDir) -> Result<Settings, String> {
++        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
++        let channel = match var("OWLY_LILAC_CHANNEL") {
++            Some(c) => c.parse::<u8>().map_err(|e| format!("OWLY_LILAC_CHANNEL: {e}"))?,
++            None => 44,
++        };
++        if Channel(channel).freq_mhz().is_none() || !Channel::SOCIAL.contains(&Channel(channel)) {
++            return Err(format!("OWLY_LILAC_CHANNEL: {channel} isn't 6, 44 or 149"));
++        }
++        let addr = match var("OWLY_LILAC_ADDR") {
++            Some(a) => a.parse::<MacAddr>().map_err(|_| format!("OWLY_LILAC_ADDR: {a}"))?,
++            None => TEST_ADDR,
++        };
++        let vdev = match var("OWLY_LILAC_VDEV") {
++            Some(v) => v.parse::<u32>().map_err(|e| format!("OWLY_LILAC_VDEV: {e}"))?,
++            None => 0,
++        };
++        let width = match var("OWLY_LILAC_WIDTH") {
++            Some(w) => w.parse::<u32>().map_err(|e| format!("OWLY_LILAC_WIDTH: {e}"))?,
++            None => 20,
++        };
++        let announce = match var("OWLY_LILAC_ANNOUNCE").as_deref() {
++            None | Some("shared") => Announce::SHARED,
++            Some("fixed") => Announce::FIXED,
++            Some(a) => {
++                let bad = || format!("OWLY_LILAC_ANNOUNCE: {a} isn't shared, fixed or COUNT/INTERVAL_MS");
++                let (c, i) = a.split_once('/').ok_or_else(bad)?;
++                Announce {
++                    count: c.parse().map_err(|_| bad())?,
++                    interval: Duration::from_millis(i.parse().map_err(|_| bad())?),
++                    pause: Announce::SHARED.pause,
++                }
++            }
++        };
++        if center_freq(channel, width).is_none() {
++            return Err(format!("OWLY_LILAC_WIDTH: {width} MHz isn't possible on channel {channel}"));
++        }
++        Ok(Settings {
++            width,
++            iface: var("OWLY_LILAC_IFACE").unwrap_or_else(|| "wlan0".into()),
++            channel,
++            addr,
++            vdev,
++            announce,
++            run_dir,
++        })
++    }
++
++    pub fn default_run_dir() -> RunDir {
++        RunDir::new(RUN_DIR)
++    }
++}
++
++/// What the probe reports: the knobs say whether this is the test kernel.
++pub fn probe(settings: &Settings) -> Capabilities {
++    let knobs = std::path::Path::new(PEER_KNOB).exists();
++    let mut c = Capabilities::none();
++    c.station = Some(settings.iface.clone());
++    c.driver = Some("wlan (qcacld-3.0, lilac test kernel)".into());
++    c.status = Some(if knobs { Status::Untested } else { Status::Broken });
++    c.mode = Some(Mode::Exclusive);
++    c.channel = Some(settings.channel);
++    c.hardware = knobs;
++    if !knobs {
++        c.issues
++            .push("No lilac_peer knob: this isn't the lilac test kernel (tx16 or later).".into());
++    }
++    c
++}
++
++/// The lilac backend.
++pub struct Lilac {
++    settings: Settings,
++    live: Option<Live>,
++}
++
++struct Live {
++    running: Running,
++    peers: Arc<Mutex<HashSet<MacAddr>>>,
++    supervisor: tokio::task::JoinHandle<()>,
++}
++
++impl Lilac {
++    pub fn new(settings: Settings) -> Lilac {
++        Lilac { settings, live: None }
++    }
++}
++
++impl Backend for Lilac {
++    async fn up(&mut self) -> Result<Link, Error> {
++        if self.live.is_some() {
++            return Err(Error::not_now("The radio is already up."));
++        }
++        let s = self.settings.clone();
++        s.run_dir
++            .create()
++            .map_err(|e| Error::no_radio(format!("{}: {e}", s.run_dir.path().display())))?;
++        let fw_peers: Arc<Mutex<HashSet<MacAddr>>> = Arc::default();
++        let (peers_tx, peers) = watch::channel(Vec::<PeerInfo>::new());
++        let started = {
++            let s = s.clone();
++            let fw_peers = fw_peers.clone();
++            tokio::task::spawn_blocking(move || start(&s, fw_peers, peers_tx))
++                .await
++                .map_err(|e| Error::no_radio(e.to_string()))?
++        };
++        let (running, index) = match started {
++            Ok(r) => r,
++            Err(e) => {
++                let s2 = s.clone();
++                let _ = tokio::task::spawn_blocking(move || teardown(&s2, &HashSet::new())).await;
++                return Err(Error::no_radio(format!("Couldn't start AWDL: {e}")));
++            }
++        };
++        let (state_tx, state) = watch::channel(LinkState::Up);
++        let mut failed = running.failed();
++        let supervisor = tokio::spawn(async move {
++            loop {
++                if let Some(why) = failed.borrow_and_update().clone() {
++                    let _ = state_tx.send(LinkState::Lost(why));
++                    return;
++                }
++                if failed.changed().await.is_err() {
++                    return;
++                }
++            }
++        });
++        self.live = Some(Live {
++            running,
++            peers: fw_peers,
++            supervisor,
++        });
++        Ok(Link {
++            name: AWDL_IFACE.into(),
++            index,
++            mac: s.addr,
++            addr: s.addr.link_local(),
++            // owly's burst for a fixed radio is 64 copies 16 ms apart every 3 s.
++            // Here every frame goes through the firmware's management queue
++            // at 1 Mbps, so such a burst holds the queue for about 1 s in 3,
++            // and unicast replies behind it missed the Mac's channel-6 slot
++            // (lilac run 41). The 3-copy burst instead (run 42 tests it), unless
++            // OWLY_LILAC_ANNOUNCE says otherwise: an iPhone visits channel 6
++            // for one slot in 16 (lilac runs 51, 53).
++            announce: Some(s.announce),
++            peers,
++            state,
++        })
++    }
++
++    async fn down(&mut self) -> Result<(), Error> {
++        let Some(live) = self.live.take() else {
++            return Ok(());
++        };
++        live.supervisor.abort();
++        live.running.stop();
++        let left = live.peers.lock().unwrap().clone();
++        let s = self.settings.clone();
++        tokio::task::spawn_blocking(move || teardown(&s, &left))
++            .await
++            .map_err(|e| Error::no_radio(e.to_string()))?;
++        Ok(())
++    }
++
++    async fn recover(&mut self) -> Result<(), Error> {
++        if self.settings.run_dir.read(MARKER).is_none() {
++            return Ok(());
++        }
++        tracing::warn!("a lilac session was left up; giving Wi-Fi back");
++        let s = self.settings.clone();
++        tokio::task::spawn_blocking(move || teardown(&s, &HashSet::new()))
++            .await
++            .map_err(|e| Error::no_radio(e.to_string()))?;
++        Ok(())
++    }
++}
++
++/// Takes the station off the air, makes it the cell and starts the node.
++fn start(
++    s: &Settings,
++    fw_peers: Arc<Mutex<HashSet<MacAddr>>>,
++    peers: watch::Sender<Vec<PeerInfo>>,
++) -> io::Result<(Running, u32)> {
++    let index = if_index(&s.iface)?;
++    let own = std::fs::read_to_string(format!("/sys/class/net/{}/address", s.iface))?;
++    s.run_dir.write(MARKER, own.trim().as_bytes())?;
++
++    run("systemctl", &["stop", "connman"]);
++    run("systemctl", &["stop", "wpa_supplicant"]);
++    let mut rtnl = Rtnl::open()?;
++    let mut nl = Nl80211::open()?;
++    rtnl.set_up(index, false)?;
++    rtnl.set_mac(index, s.addr)?;
++    nl.set_kind(index, Kind::Adhoc)?;
++    rtnl.set_up(index, true)?;
++    std::thread::sleep(Duration::from_secs(1));
++
++    // Frames registered for go to the socket that registered, which is
++    // the one the node reads.
++    let genl = Genl::open("nl80211")?;
++    let family = genl.family();
++    let mlme = genl.group("mlme");
++    drop(genl);
++    // Transmit status (CMD_FRAME_TX_STATUS, acknowledged or not) is multicast to nl80211's mlme group; a bind
++    // address's group mask covers IDs 1 to 32.
++    let groups = match mlme {
++        Some(g) if (1..=32).contains(&g) => 1u32 << (g - 1),
++        other => {
++            tracing::info!("nl80211 mlme group {other:?}: not joined, no ACK counts");
++            0
++        }
++    };
++    let air_fd = genl_socket(groups)?;
++    let mut a = Attrs::new();
++    a.u32(ATTR_IFINDEX, index)
++        .u16(ATTR_FRAME_TYPE, FRAME_TYPE_ACTION)
++        .bytes(ATTR_FRAME_MATCH, &[]);
++    genl_request_blocking(&air_fd, family, CMD_REGISTER_FRAME, &a)?;
++
++    join(&air_fd, family, index, s.channel, s.width)?;
++    run("/usr/sbin/ip", &["link", "set", &s.iface, "promisc", "on", "allmulticast", "on"]);
++    run("/usr/sbin/ip", &["maddr", "add", "33:33:00:00:00:fb", "dev", &s.iface]);
++    if let Err(e) = std::fs::write(PROMISC_KNOB, "2") {
++        tracing::info!("{PROMISC_KNOB}: {e}");
++    }
++    nix::fcntl::fcntl(
++        &air_fd,
++        nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
++    )?;
++    let pkt = packet_socket(index, false)?;
++
++    // awdl0, as native.rs makes it.
++    let tap_fd = open_tap(AWDL_IFACE)?;
++    let tap_index = if_index(AWDL_IFACE)?;
++    let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{AWDL_IFACE}/addr_gen_mode"), "1");
++    let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{AWDL_IFACE}/accept_dad"), "0");
++    rtnl.set_mac(tap_index, s.addr)?;
++    rtnl.set_mtu(tap_index, TAP_MTU)?;
++    rtnl.add_link_local_nodad(tap_index, s.addr.link_local())?;
++    rtnl.set_up(tap_index, true)?;
++    run("/usr/sbin/ip", &["-6", "rule", "del", "pref", RULE_PREF]);
++    run("/usr/sbin/ip", &["-6", "rule", "add", "oif", AWDL_IFACE, "lookup", ROUTE_TABLE, "pref", RULE_PREF]);
++    run("/usr/sbin/ip", &["-6", "route", "replace", "fe80::/64", "dev", AWDL_IFACE, "table", ROUTE_TABLE]);
++
++    let mut cfg = Config::new(
++        s.addr,
++        "lilac",
++        RadioConstraints {
++            channel: Channel(s.channel),
++            presence: Presence::Fixed,
++        },
++    );
++    // The firmware reports no RSSI with every frame; take any peer.
++    cfg.rssi_threshold = None;
++    // Frames go through the firmware's management path: keep them small.
++    cfg.max_frame = 1600;
++    // HT Capabilities stay announced: without them (lilac run 44) the Mac
++    // stopped sending the phone data and no longer listed it in AirDrop.
++    // OWLY_LILAC_HT=0 leaves them out, for tests.
++    cfg.advertise_ht = std::env::var("OWLY_LILAC_HT").map_or(true, |v| v != "0");
++    // A 20 MHz cell says so: with the 40 MHz bits, Apple peers on 5 GHz send to us 40 MHz wide,
++    // which the cell can't receive. OWLY_LILAC_HT_CAPS (hex) sets the capability word, for tests.
++    cfg.ht = if s.width <= 20 {
++        owly_awdl::tlv::HtCapabilities::ONE_STREAM_20MHZ
++    } else {
++        owly_awdl::tlv::HtCapabilities::ONE_STREAM
++    };
++    if let Ok(v) = std::env::var("OWLY_LILAC_HT_CAPS")
++        && let Ok(caps) = u16::from_str_radix(v.trim_start_matches("0x"), 16)
++    {
++        cfg.ht.capabilities = caps;
++    }
++    tracing::info!("HT capabilities {:#06x}", cfg.ht.capabilities);
++    // OWLY_AWDL_COUNTRY (two capital letters) replaces legacy's X0 in the Data Path State (lilac run 61).
++    if let Ok(c) = std::env::var("OWLY_AWDL_COUNTRY")
++        && c.len() == 2
++        && c.bytes().all(|b| b.is_ascii_uppercase())
++    {
++        let b = c.as_bytes();
++        cfg.country = [b[0], b[1], 0];
++        tracing::info!("AWDL country {c}");
++    }
++    // OWLY_AWDL_SOCIAL_MAP (hex, such as 3 for channels 6 and 44, as an iPhone announces) replaces the master
++    // channel's bit in the Data Path State's social channel map (lilac run 62).
++    if let Ok(m) = std::env::var("OWLY_AWDL_SOCIAL_MAP")
++        && let Ok(m) = u16::from_str_radix(m.trim_start_matches("0x"), 16)
++    {
++        cfg.social_map = Some(m);
++        tracing::info!("AWDL social channel map {m:#06x}");
++    }
++    let own = s.addr;
++    let vdev = s.vdev;
++    // An iPhone acknowledges none of the 1 Mbit/s CCK frames the firmware sends on channel 6 (lilac run 54).
++    let no_cck = std::env::var("OWLY_LILAC_NO_CCK").is_ok_and(|v| v == "1");
++    // Data frames through the data path instead of the management path (lilac run 61).
++    let data_packet = std::env::var("OWLY_LILAC_DATA_TX").is_ok_and(|v| v == "packet");
++    if data_packet {
++        tracing::info!("data frames go out on the packet socket (802.3)");
++    }
++    let running = driver::spawn(
++        cfg,
++        move || {
++            let air = LilacAir {
++                nl: register(air_fd)?,
++                family,
++                ifindex: index,
++                pkt: register(pkt)?,
++                own,
++                buf: vec![0; 64 * 1024],
++                pbuf: vec![0; 16 * 1024],
++                pending: VecDeque::new(),
++                seq: 1000,
++                no_cck,
++                data_packet,
++                data_sent: (0, 0),
++                acks: Default::default(),
++                acks_logged: std::time::Instant::now(),
++                chanseqs: Default::default(),
++            };
++            let tap = LilacTap {
++                fd: register(tap_fd)?,
++                index: tap_index,
++                rtnl,
++                buf: vec![0; 16 * 1024],
++                vdev,
++                fw_peers,
++            };
++            Ok((air, tap))
++        },
++        peers,
++    )?;
++    Ok((running, tap_index))
++}
++
++/// Gives Wi-Fi back. Best effort: each step is tried whatever the one
++/// before did.
++fn teardown(s: &Settings, fw_peers: &HashSet<MacAddr>) {
++    for mac in fw_peers {
++        let _ = std::fs::write(PEER_KNOB, format!("{} {mac} 0", s.vdev));
++    }
++    let _ = std::fs::write(PROMISC_KNOB, "0");
++    // awdl0's route went with awdl0; its rule stays unless removed.
++    run("/usr/sbin/ip", &["-6", "rule", "del", "pref", RULE_PREF]);
++    run("/usr/sbin/ip", &["maddr", "del", "33:33:00:00:00:fb", "dev", &s.iface]);
++    run("/usr/sbin/ip", &["link", "set", &s.iface, "promisc", "off", "allmulticast", "off"]);
++    if let (Ok(index), Ok(mut nl), Ok(mut rtnl)) = (if_index(&s.iface), Nl80211::open(), Rtnl::open()) {
++        let _ = nl.leave_ibss(index);
++        let _ = rtnl.set_up(index, false);
++        if let Some(own) = s.run_dir.read(MARKER).and_then(|m| m.trim().parse::<MacAddr>().ok()) {
++            if let Err(e) = rtnl.set_mac(index, own) {
++                tracing::warn!("couldn't give {} its MAC {own} back: {e}", s.iface);
++            }
++        }
++        if let Err(e) = nl.set_kind(index, Kind::Station) {
++            tracing::warn!("couldn't make {} a station again: {e}", s.iface);
++        }
++        let _ = rtnl.set_up(index, true);
++    }
++    run("systemctl", &["start", "wpa_supplicant"]);
++    run("systemctl", &["start", "connman"]);
++    // connman comes back powered but sometimes not connected (lilac run
++    // 37); toggling the technology reconnects it.
++    std::thread::sleep(Duration::from_secs(3));
++    run("connmanctl", &["disable", "wifi"]);
++    run("connmanctl", &["enable", "wifi"]);
++    s.run_dir.remove(MARKER);
++}
++
++fn run(cmd: &str, args: &[&str]) {
++    match Command::new(cmd).args(args).status() {
++        Ok(st) if st.success() => {}
++        Ok(st) => tracing::info!("{cmd} {}: {st}", args.join(" ")),
++        Err(e) => tracing::info!("{cmd}: {e}"),
++    }
++}
++
++/// Joins the cell: HT20 first, as owly's exclusive mode does (an iPhone
++/// sends its unicast at HT rates), else without HT, as the lilac tests did.
++fn join(fd: &OwnedFd, family: u16, index: u32, channel: u8, width: u32) -> io::Result<()> {
++    let freq = Channel(channel)
++        .freq_mhz()
++        .ok_or_else(|| io::Error::other(format!("no frequency for channel {channel}")))?;
++    let base = || {
++        let mut a = Attrs::new();
++        a.u32(ATTR_IFINDEX, index)
++            .bytes(ATTR_SSID, b"owly-awdl")
++            .u32(ATTR_WIPHY_FREQ, freq)
++            .flag(ATTR_FREQ_FIXED)
++            .bytes(ATTR_MAC, &BSSID.0)
++            .u32(ATTR_BEACON_INTERVAL, 100);
++        a
++    };
++    if width > 20 {
++        let center = center_freq(channel, width)
++            .ok_or_else(|| io::Error::other(format!("no {width} MHz block for channel {channel}")))?;
++        let mut a = base();
++        a.u32(ATTR_CHANNEL_WIDTH, if width == 80 { CHAN_WIDTH_80 } else { CHAN_WIDTH_40 })
++            .u32(ATTR_CENTER_FREQ1, center);
++        tracing::info!("joining a {width} MHz cell on {freq} MHz, center {center} MHz");
++        return genl_request_blocking(fd, family, CMD_JOIN_IBSS, &a);
++    }
++    let mut ht = base();
++    ht.u32(ATTR_WIPHY_CHANNEL_TYPE, CHAN_HT20);
++    match genl_request_blocking(fd, family, CMD_JOIN_IBSS, &ht) {
++        Ok(()) => Ok(()),
++        Err(e) => {
++            tracing::info!("no HT20 cell ({e}); joining without HT");
++            genl_request_blocking(fd, family, CMD_JOIN_IBSS, &base())
++        }
++    }
++}
++
++/// The center frequency of the 40 or 80 MHz block a 5 GHz channel is the
++/// primary of; for 20 MHz the channel's own frequency.
++fn center_freq(channel: u8, width: u32) -> Option<u32> {
++    let f = Channel(channel).freq_mhz()?;
++    match width {
++        20 => Some(f),
++        40 if channel >= 36 => Some(if (channel / 4) % 2 == 1 { f + 10 } else { f - 10 }),
++        80 if channel >= 36 => {
++            let first = match channel { 36..=48 => 36u32, 52..=64 => 52, 100..=112 => 100, 116..=128 => 116, 132..=144 => 132, 149..=161 => 149, _ => return None };
++            Some(5000 + 5 * (first + 6))
++        }
++        _ => None,
++    }
++}
++
++/// A generic netlink socket of our own, blocking with a timeout until the
++/// node takes it.
++fn genl_socket(groups: u32) -> io::Result<OwnedFd> {
++    let fd = socket(
++        AddressFamily::Netlink,
++        SockType::Raw,
++        SockFlag::SOCK_CLOEXEC,
++        SockProtocol::NetlinkGeneric,
++    )?;
++    bind(fd.as_raw_fd(), &NetlinkAddr::new(0, groups))?;
++    nix::sys::socket::setsockopt(
++        &fd,
++        nix::sys::socket::sockopt::ReceiveTimeout,
++        &nix::sys::time::TimeVal::new(15, 0),
++    )?;
++    Ok(fd)
++}
++
++fn genl_message(family: u16, flags: u16, seq: u32, cmd: u8, a: &Attrs) -> Vec<u8> {
++    let len = 16 + 4 + a.0.len();
++    let mut m = Vec::with_capacity(len);
++    m.extend_from_slice(&(len as u32).to_ne_bytes());
++    m.extend_from_slice(&family.to_ne_bytes());
++    m.extend_from_slice(&flags.to_ne_bytes());
++    m.extend_from_slice(&seq.to_ne_bytes());
++    m.extend_from_slice(&0u32.to_ne_bytes());
++    m.extend_from_slice(&[cmd, 0, 0, 0]);
++    m.extend_from_slice(&a.0);
++    m
++}
++
++/// Sends a request and waits for its acknowledgement.
++fn genl_request_blocking(fd: &OwnedFd, family: u16, cmd: u8, a: &Attrs) -> io::Result<()> {
++    let seq = 1 + cmd as u32;
++    let msg = genl_message(family, netlink::NLM_F_REQUEST | netlink::NLM_F_ACK, seq, cmd, a);
++    send(fd.as_raw_fd(), &msg, MsgFlags::empty())?;
++    let mut buf = vec![0u8; 64 * 1024];
++    loop {
++        let n = recv(fd.as_raw_fd(), &mut buf, MsgFlags::empty())?;
++        let mut rest = &buf[..n];
++        while rest.len() >= 16 {
++            let len = netlink::u32_at(rest, 0) as usize;
++            if len < 16 || len > rest.len() {
++                break;
++            }
++            let ty = netlink::u16_at(rest, 4);
++            let mseq = netlink::u32_at(rest, 8);
++            if ty == 2 && mseq == seq {
++                let err = i32::from_ne_bytes(rest[16..20].try_into().unwrap());
++                return if err == 0 {
++                    Ok(())
++                } else {
++                    Err(io::Error::from_raw_os_error(-err))
++                };
++            }
++            rest = &rest[netlink::align(len).min(rest.len())..];
++        }
++    }
++}
++
++/// Gives a data frame the firmware handed up as 802.3 its 802.11 header
++/// back: data, not to or from a DS, on AWDL's BSSID (AWDL-1, AWDL-13). The
++/// firmware leaves the LLC/SNAP header and AWDL's data header in place and
++/// puts the body's length where an Ethernet frame has its type; a frame
++/// that comes up with an IPv6 ethertype instead gets the AWDL headers made
++/// up for it. None for anything else.
++pub fn to_80211(p: &[u8]) -> Option<Vec<u8>> {
++    if p.len() < 14 + 8 {
++        return None;
++    }
++    let tl = u16::from_be_bytes([p[12], p[13]]) as usize;
++    let mut out = Vec::with_capacity(24 + p.len());
++    out.extend_from_slice(&[0x08, 0x00, 0x00, 0x00]);
++    out.extend_from_slice(&p[0..6]);
++    out.extend_from_slice(&p[6..12]);
++    out.extend_from_slice(&BSSID.0);
++    out.extend_from_slice(&[0x00, 0x00]);
++    if tl < 0x600 {
++        let body = &p[14..(14 + tl).min(p.len())];
++        if body.len() < LLC_SNAP.len() || body[..LLC_SNAP.len()] != LLC_SNAP {
++            return None;
++        }
++        out.extend_from_slice(body);
++    } else if tl == ETHERTYPE_IPV6 as usize {
++        let ip = &p[14..];
++        if ip.len() < 40 {
++            return None;
++        }
++        let ip_len = (40 + u16::from_be_bytes([ip[4], ip[5]]) as usize).min(ip.len());
++        out.extend_from_slice(&LLC_SNAP);
++        out.extend_from_slice(&AWDL_DATA_HEAD.to_le_bytes());
++        out.extend_from_slice(&0u16.to_le_bytes());
++        out.extend_from_slice(&0u16.to_le_bytes());
++        out.extend_from_slice(&ETHERTYPE_IPV6.to_be_bytes());
++        out.extend_from_slice(&ip[..ip_len]);
++    } else {
++        return None;
++    }
++    Some(out)
++}
++
++/// The other way round from `to_80211`: an AWDL data frame (data, or QoS
++/// data, also an A-MSDU) as the 802.3 frames the firmware's data path takes:
++/// destination, source, the body's length, then the LLC/SNAP header, AWDL's
++/// data header and the packet, as the firmware hands them up. An A-MSDU
++/// subframe is already in that form. None for anything else.
++pub fn to_8023(f: &[u8]) -> Option<Vec<Vec<u8>>> {
++    let fc = u16::from_le_bytes([*f.first()?, *f.get(1)?]);
++    let (hdr, amsdu) = match fc & 0x00fc {
++        0x0008 => (24, false),
++        0x0088 => (26, f.get(24)? & 0x80 != 0),
++        _ => return None,
++    };
++    let body = f.get(hdr..)?;
++    if !amsdu {
++        if body.len() < LLC_SNAP.len() || body[..3] != LLC_SNAP[..3] {
++            return None;
++        }
++        let mut out = Vec::with_capacity(14 + body.len());
++        out.extend_from_slice(&f[4..10]);
++        out.extend_from_slice(&f[10..16]);
++        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
++        out.extend_from_slice(body);
++        return Some(vec![out]);
++    }
++    let mut out = Vec::new();
++    let mut rest = body;
++    while rest.len() >= 14 {
++        let len = u16::from_be_bytes([rest[12], rest[13]]) as usize;
++        out.push(rest.get(..14 + len)?.to_vec());
++        rest = &rest[14 + len..];
++        let pad = (4 - (14 + len) % 4) % 4;
++        rest = rest.get(pad.min(rest.len())..)?;
++    }
++    if out.is_empty() { None } else { Some(out) }
++}
++
++/// The cell: nl80211 for action frames both ways and data out, the packet
++/// socket for data in.
++struct LilacAir {
++    nl: AsyncFd<OwnedFd>,
++    family: u16,
++    ifindex: u32,
++    pkt: AsyncFd<OwnedFd>,
++    own: MacAddr,
++    buf: Vec<u8>,
++    pbuf: Vec<u8>,
++    pending: VecDeque<Received>,
++    seq: u32,
++    /// Send with NL80211_ATTR_TX_NO_CCK_RATE (OWLY_LILAC_NO_CCK=1).
++    no_cck: bool,
++    /// Data frames as 802.3 on the packet socket (OWLY_LILAC_DATA_TX=packet).
++    data_packet: bool,
++    /// 802.3 frames written to the packet socket: (taken, refused), logged with the ACK counts.
++    data_sent: (u64, u64),
++    /// Unicast frames we sent, per receiver: (acknowledged, not), logged every 10 s (lilac run 59).
++    acks: std::collections::BTreeMap<[u8; 6], (u64, u64)>,
++    acks_logged: std::time::Instant,
++    /// Each peer's last channel sequence (AWDL TLV 18), to log changes.
++    chanseqs: std::collections::HashMap<[u8; 6], Vec<u8>>,
++}
++
++impl LilacAir {
++    /// The frames in one netlink read.
++    fn absorb(&mut self, n: usize) {
++        let mut rest = &self.buf[..n];
++        while rest.len() >= 16 {
++            let len = netlink::u32_at(rest, 0) as usize;
++            if len < 16 || len > rest.len() {
++                break;
++            }
++            let ty = netlink::u16_at(rest, 4);
++            let body = &rest[16..len];
++            if ty == 2 {
++                let err = body.get(..4).map(|b| i32::from_ne_bytes(b.try_into().unwrap())).unwrap_or(0);
++                if err != 0 {
++                    tracing::debug!("the driver refused a frame: {}", io::Error::from_raw_os_error(-err));
++                }
++            } else if ty == self.family && body.len() > 4 && body[0] == CMD_FRAME_TX_STATUS {
++                let attrs = &body[4..];
++                if let Some(frame) = netlink::attr(attrs, ATTR_FRAME) {
++                    if frame.len() >= 10 && frame[4] & 1 == 0 {
++                        let mut ra = [0u8; 6];
++                        ra.copy_from_slice(&frame[4..10]);
++                        let e = self.acks.entry(ra).or_default();
++                        if netlink::attr(attrs, ATTR_ACK).is_some() {
++                            e.0 += 1;
++                        } else {
++                            e.1 += 1;
++                        }
++                    }
++                }
++                if self.data_packet && self.acks.is_empty() && self.acks_logged.elapsed() >= Duration::from_secs(10) {
++                    tracing::info!("DATA802.3 written/refused: {}/{}", self.data_sent.0, self.data_sent.1);
++                    self.acks_logged = std::time::Instant::now();
++                }
++                if self.acks_logged.elapsed() >= Duration::from_secs(10) && !self.acks.is_empty() {
++                    let shown: Vec<String> =
++                        self.acks.iter().map(|(ra, (y, n))| format!("{} {}/{}", MacAddr(*ra), y, y + n)).collect();
++                    tracing::info!("ACKS acknowledged/sent unicast: {}", shown.join(", "));
++                    if self.data_packet {
++                        tracing::info!("DATA802.3 written/refused: {}/{}", self.data_sent.0, self.data_sent.1);
++                    }
++                    self.acks_logged = std::time::Instant::now();
++                }
++            } else if ty == self.family && body.len() > 4 && body[0] == CMD_FRAME {
++                let attrs = &body[4..];
++                if let Some(frame) = netlink::attr(attrs, ATTR_FRAME) {
++                    log_chanseq(&mut self.chanseqs, frame);
++                    let rssi = netlink::attr(attrs, ATTR_RX_SIGNAL_DBM)
++                        .and_then(netlink::as_u32)
++                        .map(|v| (v as i32).clamp(-128, 127) as i8);
++                    self.pending.push_back(Received {
++                        bytes: frame.to_vec(),
++                        rssi,
++                    });
++                }
++            }
++            rest = &rest[netlink::align(len).min(rest.len())..];
++        }
++    }
++}
++
++/// Logs a peer's channel sequence (TLV 18 of its AWDL action frames) when
++/// it changes: 16 slots, `-` for a slot the peer is on no channel.
++fn log_chanseq(seen: &mut std::collections::HashMap<[u8; 6], Vec<u8>>, f: &[u8]) {
++    // MAC header (24) + AWDL action header (16), then TLVs.
++    if f.len() < 40 || f[0] != 0xd0 || f[24] != 127 || f[25..28] != [0x00, 0x17, 0xf2] || f[28] != 8 {
++        return;
++    }
++    let mut src = [0u8; 6];
++    src.copy_from_slice(&f[10..16]);
++    let mut o = 40;
++    while o + 3 <= f.len() {
++        let (t, l) = (f[o], u16::from_le_bytes([f[o + 1], f[o + 2]]) as usize);
++        let v = &f[(o + 3).min(f.len())..(o + 3 + l).min(f.len())];
++        if t == 18 && v.len() >= 6 {
++            let (count, enc) = (v[0] as usize + 1, v[1]);
++            let size = if enc == 0 { 1 } else { 2 };
++            let chans: Vec<u8> = (0..count.min(16))
++                .filter_map(|i| v.get(6 + i * size + if enc == 1 { 1 } else { 0 }).copied())
++                .collect();
++            if seen.get(&src) != Some(&chans) {
++                let shown: Vec<String> = chans
++                    .iter()
++                    .map(|c| if *c == 0 { "-".to_string() } else { c.to_string() })
++                    .collect();
++                tracing::info!("chanseq {} {}", MacAddr(src), shown.join(" "));
++                seen.insert(src, chans);
++            }
++            return;
++        }
++        o += 3 + l;
++    }
++}
++
++/// What one wakeup read.
++enum Got {
++    Nl(usize),
++    Pkt(usize),
++    Nothing,
++}
++
++impl Air for LilacAir {
++    async fn recv(&mut self) -> io::Result<Received> {
++        loop {
++            if let Some(r) = self.pending.pop_front() {
++                return Ok(r);
++            }
++            let got = tokio::select! {
++                ready = self.nl.readable() => {
++                    let mut guard = ready?;
++                    let buf = &mut self.buf;
++                    match guard.try_io(|fd| Ok(recv(fd.get_ref().as_raw_fd(), buf, MsgFlags::empty())?)) {
++                        Ok(Ok(n)) => Got::Nl(n),
++                        Ok(Err(e)) if e.raw_os_error() == Some(nix::libc::ENOBUFS) => {
++                            tracing::debug!("nl80211 socket overran");
++                            Got::Nothing
++                        }
++                        Ok(Err(e)) => return Err(io::Error::new(e.kind(), format!("nl80211: {e}"))),
++                        Err(_would_block) => Got::Nothing,
++                    }
++                }
++                ready = self.pkt.readable() => {
++                    let mut guard = ready?;
++                    let pbuf = &mut self.pbuf;
++                    match guard.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), pbuf)?)) {
++                        Ok(Ok(n)) => Got::Pkt(n),
++                        Ok(Err(e)) => return Err(io::Error::new(e.kind(), format!("packet socket: {e}"))),
++                        Err(_would_block) => Got::Nothing,
++                    }
++                }
++            };
++            match got {
++                Got::Nl(n) => self.absorb(n),
++                Got::Pkt(n) => {
++                    let p = &self.pbuf[..n];
++                    if n >= 12 && p[6..12] != self.own.0 {
++                        if let Some(bytes) = to_80211(p) {
++                            return Ok(Received { bytes, rssi: None });
++                        }
++                    }
++                }
++                Got::Nothing => {}
++            }
++        }
++    }
++
++    fn send(&mut self, frame: Frame) -> Result<(), Frame> {
++        if self.data_packet
++            && let Some(frames) = to_8023(&frame.bytes)
++        {
++            for (i, f) in frames.iter().enumerate() {
++                match nix::unistd::write(self.pkt.get_ref(), f) {
++                    Ok(_) => self.data_sent.0 += 1,
++                    Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::ENOBUFS) if i == 0 => return Err(frame),
++                    Err(e) => {
++                        self.data_sent.1 += 1;
++                        tracing::debug!("packet socket refused a data frame: {e}");
++                    }
++                }
++            }
++            return Ok(());
++        }
++        self.seq = self.seq.wrapping_add(1);
++        let mut a = Attrs::new();
++        a.u32(ATTR_IFINDEX, self.ifindex).bytes(ATTR_FRAME, &frame.bytes);
++        if self.no_cck {
++            a.flag(ATTR_TX_NO_CCK_RATE);
++        }
++        let msg = genl_message(self.family, netlink::NLM_F_REQUEST, self.seq, CMD_FRAME, &a);
++        match send(self.nl.get_ref().as_raw_fd(), &msg, MsgFlags::MSG_DONTWAIT) {
++            Ok(_) => Ok(()),
++            Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::ENOBUFS) => Err(frame),
++            Err(e) => {
++                tracing::debug!("couldn't send a frame: {e}");
++                Ok(())
++            }
++        }
++    }
++}
++
++/// `awdl0`, as native.rs's, and the firmware's peer table.
++struct LilacTap {
++    fd: AsyncFd<OwnedFd>,
++    index: u32,
++    rtnl: Rtnl,
++    buf: Vec<u8>,
++    vdev: u32,
++    fw_peers: Arc<Mutex<HashSet<MacAddr>>>,
++}
++
++impl Netif for LilacTap {
++    async fn recv(&mut self) -> io::Result<Ipv6Packet> {
++        loop {
++            let mut guard = self.fd.readable().await?;
++            let buf = &mut self.buf;
++            match guard.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), buf)?)) {
++                Ok(Ok(n)) => {
++                    if let Some(packet) = Ipv6Packet::from_ethernet(&self.buf[..n]) {
++                        return Ok(packet);
++                    }
++                }
++                Ok(Err(e)) => return Err(io::Error::new(e.kind(), format!("{AWDL_IFACE}: {e}"))),
++                Err(_would_block) => {}
++            }
++        }
++    }
++
++    fn deliver(&mut self, packet: Ipv6Packet) {
++        let frame = packet.to_ethernet();
++        if let Err(e) = nix::unistd::write(self.fd.get_ref(), &frame)
++            && e != nix::errno::Errno::EAGAIN
++        {
++            tracing::debug!("{AWDL_IFACE} refused a packet: {e}");
++        }
++    }
++
++    fn peer_up(&mut self, mac: MacAddr) {
++        // OWLY_LILAC_PEER_FLAGS (hex, as the knob reads it) overrides PEER_ADD, for tests: 7 = a legacy peer (lilac run 61).
++        let flags = std::env::var("OWLY_LILAC_PEER_FLAGS")
++            .ok()
++            .and_then(|v| u32::from_str_radix(&v, 16).ok())
++            .unwrap_or(PEER_ADD);
++        match std::fs::write(PEER_KNOB, format!("{} {mac} {flags:x}", self.vdev)) {
++            Ok(()) => {
++                self.fw_peers.lock().unwrap().insert(mac);
++                tracing::info!("firmware peer {mac} added");
++            }
++            Err(e) => tracing::warn!("no firmware peer for {mac}: {e}"),
++        }
++        if let Err(e) = self.rtnl.add_neighbour(self.index, mac.link_local(), mac) {
++            tracing::warn!("no neighbour entry for {mac}: {e}");
++        }
++    }
++
++    fn peer_down(&mut self, mac: MacAddr) {
++        let _ = self.rtnl.del_neighbour(self.index, mac.link_local());
++        if self.fw_peers.lock().unwrap().remove(&mac) {
++            let _ = std::fs::write(PEER_KNOB, format!("{} {mac} 0", self.vdev));
++            tracing::info!("firmware peer {mac} removed");
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn an_8023_frame_with_a_length_gets_its_80211_header_back() {
++        // As run 35 saw them: dst, src, length, LLC/SNAP, AWDL header, IPv6.
++        let mut p = vec![0x33, 0x33, 0, 0, 0, 0xfb, 0x9a, 0xce, 0x11, 0x44, 0x4d, 0xb6];
++        let body: Vec<u8> = LLC_SNAP
++            .iter()
++            .copied()
++            .chain([0x03, 0x04, 0x10, 0x00, 0, 0, 0x86, 0xdd])
++            .chain([0x60; 40])
++            .collect();
++        p.extend_from_slice(&(body.len() as u16).to_be_bytes());
++        p.extend_from_slice(&body);
++        p.extend_from_slice(&[0; 6]); // Ethernet padding
++        let f = to_80211(&p).unwrap();
++        assert_eq!(&f[..4], &[0x08, 0, 0, 0]);
++        assert_eq!(&f[4..10], &p[0..6]);
++        assert_eq!(&f[10..16], &p[6..12]);
++        assert_eq!(&f[16..22], &BSSID.0);
++        assert_eq!(&f[24..], &body[..]);
++    }
++
++    #[test]
++    fn a_data_frame_goes_out_as_8023_and_comes_back() {
++        let p = [
++            0x02u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x02, 0x66, 0x77, 0x88, 0x99, 0xaa, 0x00, 0x14,
++            0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00, 0x03, 0x04, 0x05, 0x00, 0x00, 0x00, 0x86, 0xdd, 1, 2, 3, 4,
++        ];
++        let f = to_80211(&p).unwrap();
++        assert_eq!(to_8023(&f).unwrap(), vec![p.to_vec()]);
++    }
++
++    #[test]
++    fn an_amsdu_goes_out_as_one_8023_frame_per_subframe() {
++        let sub = |n: u8| {
++            let mut v = vec![0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x02, 0x66, 0x77, 0x88, 0x99, 0xaa, 0x00, 0x0b];
++            v.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00, 0x03, 0x04, n]);
++            v
++        };
++        let mut f = vec![0x88, 0x00, 0, 0];
++        f.extend_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x02, 0x66, 0x77, 0x88, 0x99, 0xaa]);
++        f.extend_from_slice(&BSSID.0);
++        f.extend_from_slice(&[0, 0, 0x80, 0x00]);
++        f.extend_from_slice(&sub(1));
++        f.extend_from_slice(&[0, 0, 0]);
++        f.extend_from_slice(&sub(2));
++        assert_eq!(to_8023(&f).unwrap(), vec![sub(1), sub(2)]);
++        assert!(to_8023(&[0xd0, 0x00, 0, 0]).is_none());
++    }
++
++    #[test]
++    fn center_frequencies() {
++        assert_eq!(center_freq(44, 80), Some(5210));
++        assert_eq!(center_freq(149, 80), Some(5775));
++        assert_eq!(center_freq(44, 40), Some(5230));
++        assert_eq!(center_freq(40, 40), Some(5190));
++        assert_eq!(center_freq(149, 40), Some(5755));
++        assert_eq!(center_freq(6, 20), Some(2437));
++        assert_eq!(center_freq(6, 40), None);
++    }
++
++    #[test]
++    fn anything_but_awdl_data_is_left_out() {
++        let mut p = vec![0xff; 12];
++        p.extend_from_slice(&0x0800u16.to_be_bytes());
++        p.extend_from_slice(&[0; 40]);
++        assert!(to_80211(&p).is_none());
++    }
++}
+diff --git a/crates/owly-radio/src/native.rs b/crates/owly-radio/src/native.rs
+index 02dac1c..42ece83 100644
+--- a/crates/owly-radio/src/native.rs
++++ b/crates/owly-radio/src/native.rs
+@@ -201,14 +201,14 @@ impl Netif for Tap {
+ }
+ 
+ /// Registers a descriptor with the current runtime.
+-fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
++pub(crate) fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+     #[allow(unsafe_code)]
+     // SAFETY: an OwnedFd is open and stays the same descriptor until the
+     // AsyncFd, which owns it, is dropped.
+     unsafe { AsyncFd::register(fd) }.map_err(|e| io::Error::other(e.to_string()))
+ }
+ 
+-fn if_index(name: &str) -> io::Result<u32> {
++pub(crate) fn if_index(name: &str) -> io::Result<u32> {
+     nix::net::if_::if_nametoindex(name).map_err(|e| io::Error::other(format!("{name}: {e}")))
+ }
+ 
+@@ -288,7 +288,7 @@ fn zeroed_sockaddr_ll() -> nix::libc::sockaddr_ll {
+ /// A TAP device named `name`, carrying Ethernet frames with no packet
+ /// information header and no offloads, left down. It lasts as long as the
+ /// descriptor.
+-fn open_tap(name: &str) -> io::Result<OwnedFd> {
++pub(crate) fn open_tap(name: &str) -> io::Result<OwnedFd> {
+     use nix::fcntl::{OFlag, open};
+     use nix::libc;
+     use nix::sys::stat::Mode;
+diff --git a/crates/owly-radio/src/netlink.rs b/crates/owly-radio/src/netlink.rs
+index 9ea8671..9a2acc4 100644
+--- a/crates/owly-radio/src/netlink.rs
++++ b/crates/owly-radio/src/netlink.rs
+@@ -253,11 +253,16 @@ const GENL_ID_CTRL: u16 = 0x10;
+ const CTRL_CMD_GETFAMILY: u8 = 3;
+ const CTRL_ATTR_FAMILY_ID: u16 = 1;
+ const CTRL_ATTR_FAMILY_NAME: u16 = 2;
++const CTRL_ATTR_MCAST_GROUPS: u16 = 7;
++const CTRL_ATTR_MCAST_GRP_NAME: u16 = 1;
++const CTRL_ATTR_MCAST_GRP_ID: u16 = 2;
+ 
+ /// A generic netlink family, such as `nl80211`.
+ pub struct Genl {
+     socket: Socket,
+     family: u16,
++    /// Multicast groups, (name, ID).
++    groups: Vec<(String, u32)>,
+ }
+ 
+ impl Genl {
+@@ -266,6 +271,16 @@ impl Genl {
+         let mut a = Attrs::new();
+         a.str(CTRL_ATTR_FAMILY_NAME, name);
+         let replies = socket.request(GENL_ID_CTRL, 0, &genl_payload(CTRL_CMD_GETFAMILY, &a))?;
++        let groups = replies
++            .iter()
++            .filter_map(|m| attr(m.payload.get(4..)?, CTRL_ATTR_MCAST_GROUPS))
++            .flat_map(|g| attrs(g).map(|(_, e)| e))
++            .filter_map(|e| {
++                let name = attr(e, CTRL_ATTR_MCAST_GRP_NAME).and_then(as_str)?;
++                let id = attr(e, CTRL_ATTR_MCAST_GRP_ID).and_then(as_u32)?;
++                Some((name, id))
++            })
++            .collect();
+         let family = replies
+             .iter()
+             .find_map(|m| attr(m.payload.get(4..)?, CTRL_ATTR_FAMILY_ID).and_then(as_u16))
+@@ -275,7 +290,17 @@ impl Genl {
+                     format!("no generic netlink family {name}"),
+                 )
+             })?;
+-        Ok(Genl { socket, family })
++        Ok(Genl { socket, family, groups })
++    }
++
++    /// The family's ID, for messages sent on a socket of one's own.
++    pub fn family(&self) -> u16 {
++        self.family
++    }
++
++    /// A multicast group's ID, such as nl80211's `mlme`.
++    pub fn group(&self, name: &str) -> Option<u32> {
++        self.groups.iter().find(|(n, _)| n == name).map(|(_, id)| *id)
+     }
+ 
+     /// A command and its replies' attributes.
+diff --git a/crates/owlyd/src/main.rs b/crates/owlyd/src/main.rs
+index 4f87657..f0ffd59 100644
+--- a/crates/owlyd/src/main.rs
++++ b/crates/owlyd/src/main.rs
+@@ -24,7 +24,7 @@ use owly_radio::injection::Injection;
+ use owly_radio::rundir::{RUN_DIR, RunDir};
+ use owlyd::service::{self, Options};
+ 
+-const USAGE: &str = "usage: owlyd [--bus ADDRESS] [--run-dir DIR] [--fake ROOT]";
++const USAGE: &str = "usage: owlyd [--bus ADDRESS] [--run-dir DIR] [--fake ROOT | --lilac]";
+ 
+ fn main() -> ExitCode {
+     tracing_subscriber::fmt()
+@@ -37,9 +37,14 @@ fn main() -> ExitCode {
+     let mut bus = None;
+     let mut run_dir = None;
+     let mut fake = None;
++    let mut lilac = false;
+     let mut args = std::env::args().skip(1);
+     while let Some(a) = args.next() {
+         let value = match a.as_str() {
++            "--lilac" => {
++                lilac = true;
++                continue;
++            }
+             "--bus" => &mut bus,
+             "--run-dir" => &mut run_dir,
+             "--fake" => &mut fake,
+@@ -67,6 +72,28 @@ fn main() -> ExitCode {
+         .build()
+         .expect("a tokio runtime");
+     let served = match fake {
++        None if lilac => {
++            // The lilac backend (owly_radio::lilac), set up from the
++            // environment. Sailfish OS has polkit: the user's session may
++            // lease the radio (io.github.t4t5.Owly.acquire, allow_active).
++            let run = RunDir::new(run_dir.unwrap_or_else(|| RUN_DIR.into()));
++            let settings = match owly_radio::lilac::Settings::from_env(run) {
++                Ok(s) => s,
++                Err(e) => {
++                    tracing::error!("{e}");
++                    return ExitCode::from(1);
++                }
++            };
++            let probe_settings = settings.clone();
++            let probe = move || owly_radio::lilac::probe(&probe_settings);
++            let options = Options { bus, polkit: true };
++            rt.block_on(service::serve(
++                owly_radio::lilac::Lilac::new(settings),
++                probe,
++                options,
++                shutdown(),
++            ))
++        }
+         Some(root) => {
+             let options = Options { bus, polkit: false };
+             rt.block_on(service::serve(
+diff --git a/packaging/sailfish/50-owly.rules b/packaging/sailfish/50-owly.rules
+new file mode 100644
+index 0000000..2eabeba
+--- /dev/null
++++ b/packaging/sailfish/50-owly.rules
+@@ -0,0 +1,9 @@
++// Sailfish OS: the radio for AirDrop may be leased by the user's own system components - the
++// AirDrop toggle and share target (owly-airdropd) - which run in the privileged group; sandboxed
++// apps don't. Sailfish's sessions run their services under systemd --user, outside the logind
++// session polkit's allow_active looks at.
++polkit.addRule(function(action, subject) {
++    if (action.id == "io.github.t4t5.Owly.acquire" && subject.isInGroup("privileged")) {
++        return polkit.Result.YES;
++    }
++});
+diff --git a/packaging/sailfish/io.github.t4t5.Owly.service b/packaging/sailfish/io.github.t4t5.Owly.service
+new file mode 100644
+index 0000000..e979b6f
+--- /dev/null
++++ b/packaging/sailfish/io.github.t4t5.Owly.service
+@@ -0,0 +1,5 @@
++[D-BUS Service]
++Name=io.github.t4t5.Owly
++Exec=/bin/false
++User=root
++SystemdService=owlyd.service
+diff --git a/packaging/sailfish/owlyd.service b/packaging/sailfish/owlyd.service
+new file mode 100644
+index 0000000..dea5aae
+--- /dev/null
++++ b/packaging/sailfish/owlyd.service
+@@ -0,0 +1,31 @@
++# owlyd on Sailfish OS (Xperia XZ1 Compact, lilac): the radio service with the lilac backend
++# (owly_radio::lilac). D-Bus starts it on the first call (io.github.t4t5.Owly.service).
++#
++# Unlike the generic unit it runs as full root: for each session the lilac backend stops and
++# restarts connman and wpa_supplicant, turns wlan0 into the AWDL ad-hoc cell, and writes the test
++# kernel's knobs in /sys/module/wlan/parameters.
++#
++# The settings are those that worked with an iPhone in both directions (2026-11-19, runs 63c to 65):
++# channel 6, AWDL data through the firmware's data path (packet socket, native-wifi conversion in
++# the kernel), the firmware peer as a legacy station, so the firmware declines Block Ack.
++
++[Unit]
++Description=Owly radio service (lilac)
++After=dbus.service connman.service
++
++[Service]
++Type=dbus
++BusName=io.github.t4t5.Owly
++Environment=OWLY_LILAC_CHANNEL=6
++Environment=OWLY_LILAC_DATA_TX=packet
++Environment=OWLY_LILAC_PEER_FLAGS=7
++Environment=RUST_LOG=info
++# tx21: unicast AWDL 802.3 frames go to the firmware as native-wifi (absent on other kernels).
++ExecStartPre=-/bin/sh -c 'p=/sys/module/wlan/parameters/lilac_nwifi; [ -e $p ] && echo 1 > $p || true'
++ExecStart=/usr/libexec/owly/owlyd --lilac
++Restart=on-failure
++# /run/owly holds the recovery journal, which has to outlive a crash of owlyd so the next start
++# can give Wi-Fi back.
++RuntimeDirectory=owly
++RuntimeDirectoryPreserve=yes
++RuntimeDirectoryMode=0755
