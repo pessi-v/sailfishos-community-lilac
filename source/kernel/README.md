@@ -1,5 +1,16 @@
 # Kernel source
 
+**Git repository:** <https://github.com/pessi-v/android_kernel_sony_msm/tree/lilac-1.5> (tag `v1.5`): the complete kernel source of release 1.5,
+a fork of mer-hybris/android_kernel_sony_msm with the lilac changes as one commit each. The Wi-Fi driver changes are in the `qcacld-3.0`
+submodule, which points to <https://github.com/pessi-v/vendor-qcom-opensource-wlan-qcacld-3.0/tree/lilac-1.5> (tag `v1.5`):
+
+```
+git clone --recurse-submodules -b lilac-1.5 https://github.com/pessi-v/android_kernel_sony_msm
+```
+
+The shipped kernel was built from commit `1a3c5aa1b24d` (hence its version string) with the submodule at the fork's `lilac-1.5`; the branch's last
+commit only records that submodule revision. The same source is also described below as an upstream commit plus a diff.
+
 The kernel in `hybris-boot.img` (Linux 4.14.264, version string `4.14.264-g1a3c5aa1b24d`, build `#1 SMP PREEMPT Thu Dec 10 23:02:41 UTC 2026`) is
 built from:
 

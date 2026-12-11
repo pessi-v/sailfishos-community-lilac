@@ -160,6 +160,9 @@ Since release 1.5, files can be exchanged with Apple devices over AirDrop (teste
 
 ### Source code
 
+**Kernel source:** <https://github.com/pessi-v/android_kernel_sony_msm/tree/lilac-1.5> (complete tree of the release 1.5 kernel; clone with
+`--recurse-submodules`, details in [`source/kernel/`](source/kernel/README.md)).
+
 The source for the GPL and LGPL parts that were built or changed is in [`source/`](source/README.md): the kernel (upstream commit, the 25-file diff and the exact configuration),
 the boot image, the device-specific packages, the AirDrop packages and the changes made to the Android and hybris source trees. The source
 of unchanged packages from Jolla is available from Jolla (<https://github.com/sailfishos>, and the source code offer in Settings > About on the phone).
