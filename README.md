@@ -117,9 +117,8 @@ changes. It has not been tested by the maintainer.
    step 8. The remaining steps of that guide (TWRP and custom ROMs) are not needed.
 2. **Firmware:** the 47.2.A.11.234 firmware of step 2 is for the global G8441. The SO-02K firmware **SO-02K_47.2.B.5.38** was used instead
    (found on the Internet Archive).
-3. **Steps 3 and 4** are followed unchanged.
-4. **Flash:** `flash.sh` checks the product name and stops, because it expects `G8441`. In `flash-config.sh`, `"G8441"` on line 13
-   (in `VALID_PRODUCTS`) is replaced with `"SO-02K"`; then step 5 is followed as written.
+3. **Steps 3 to 5** are followed unchanged. `flash.sh` accepts the product name `SO-02K` (it is listed in `VALID_PRODUCTS` in
+   `flash-config.sh`).
 
 ## If something goes wrong
 
@@ -155,12 +154,14 @@ Since release 1.5, files can be exchanged with Apple devices over AirDrop (teste
   packages (the user interface and its apps). Those packages are included as Jolla publishes them and remain under Jolla's terms (shown in
   Settings > About on the phone).
 - `fimage.img001`: the factory-reset copy of the same file systems.
+- AirDrop (`owly`, `owly-ask`, `owly-airdrop-share`): [owly](https://github.com/t4t5/owly), Copyright (c) 2026 T4T5, and the Sailfish OS
+  packages built on it, under the MIT licence ([`LICENSE-owly`](LICENSE-owly)).
 - **No Sony binaries are included.** You obtain them from Sony under Sony's licence (step 3).
 
 ### Source code
 
-The source for the GPL and LGPL parts that were built or changed is in [`source/`](source/README.md): the kernel (upstream commit, the 19-file diff and the exact configuration),
-the boot image, the device-specific packages and the changes made to the Android and hybris source trees. The source
+The source for the GPL and LGPL parts that were built or changed is in [`source/`](source/README.md): the kernel (upstream commit, the 25-file diff and the exact configuration),
+the boot image, the device-specific packages, the AirDrop packages and the changes made to the Android and hybris source trees. The source
 of unchanged packages from Jolla is available from Jolla (<https://github.com/sailfishos>, and the source code offer in Settings > About on the phone).
 
 ### Trademarks and licences of this repository

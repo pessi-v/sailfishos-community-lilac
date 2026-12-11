@@ -1,4 +1,5 @@
 # flash-config.sh for the Sony Xperia XZ1 Compact (lilac, G8441), read by flash.sh.
+# SO-02K is the Docomo model of the same phone (reported to work by a user; untested by the maintainer).
 #
 # What it writes (Sailfish X layout):
 #   boot      the modular Sailfish boot image (kernel + initrd; the initrd also contains the recovery)
@@ -11,6 +12,7 @@
 
 VALID_PRODUCTS=(
 "G8441"
+"SO-02K"
 )
 
 FLASH_OPS=(
