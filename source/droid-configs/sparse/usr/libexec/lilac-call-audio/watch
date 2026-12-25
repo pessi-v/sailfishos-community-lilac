@@ -1,0 +1,16 @@
+#!/bin/sh
+# The kernel clears the switch at the end of every call, so it is set at startup and again after each call.
+SET=/usr/libexec/lilac-call-audio/set-switch
+n=0
+until $SET; do
+    n=$((n+1)); [ $n -ge 60 ] && { echo "sound card not found"; exit 1; }
+    sleep 2
+done
+echo "switch set"
+dbus-monitor --system "type='signal',interface='org.ofono.VoiceCallManager'" | while read -r line; do
+    case "$line" in
+        *member=CallAdded*) $SET ;;
+        *member=CallRemoved*) $SET; sleep 1; $SET; sleep 2; $SET && echo "switch set after call" ;;
+    esac
+done
+exit 1

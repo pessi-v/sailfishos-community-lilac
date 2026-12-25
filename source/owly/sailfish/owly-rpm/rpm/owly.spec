@@ -26,6 +26,7 @@ the share menu.
 P=%{_builddir}/../payload
 [ -d "$P" ] || P=$PWD/payload
 install -D -m755 $P/owlyd %{buildroot}%{_libexecdir}/owly/owlyd
+install -D -m644 $P/LICENSE %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
 install -D -m755 $P/owly %{buildroot}%{_bindir}/owly
 install -D -m644 $P/owlyd.service %{buildroot}%{_unitdir}/owlyd.service
 install -D -m644 $P/io.github.t4t5.Owly.service %{buildroot}%{_datadir}/dbus-1/system-services/io.github.t4t5.Owly.service
@@ -44,6 +45,7 @@ systemctl daemon-reload || :
 systemctl daemon-reload || :
 
 %files
+%{_datadir}/licenses/%{name}/LICENSE
 %{_libexecdir}/owly/owlyd
 %{_bindir}/owly
 %{_unitdir}/owlyd.service

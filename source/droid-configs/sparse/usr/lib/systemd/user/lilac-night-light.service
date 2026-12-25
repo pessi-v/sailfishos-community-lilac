@@ -1,0 +1,12 @@
+[Unit]
+Description=Night light: settings to display gains
+After=dbus.socket
+Requires=dbus.socket
+
+[Service]
+ExecStart=/bin/sh /usr/libexec/lilac-night-light/sync
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=user-session.target

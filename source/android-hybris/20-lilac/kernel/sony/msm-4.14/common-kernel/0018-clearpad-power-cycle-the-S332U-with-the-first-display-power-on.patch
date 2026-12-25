@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pessi-v <pessimo@posteo.net>
+Date: Thu, 24 Dec 2026 18:32:24 +0000
+Subject: [PATCH] (lilac) clearpad: power cycle the S332U with the first
+ display power-on
+
+The boot loader leaves the display on and the touch supply is enabled at boot,
+long before the display driver powers the panel for the first time. The S332U
+controller of panel type 5 then stays silent until the screen has been turned
+off and on once. Remove the touch supply once before the first power-on of the
+panel (somc,touch-cycle-first-on, set for panel type 5 only) and let the touch
+driver initialise the chip again in the first unblank.
+---
+ .../dts/qcom/dsi-panel-somc-lilac-sde.dtsi    |  1 +
+ .../dsi-staging/somc_panel/dsi_panel_driver.c | 20 ++++++++++++++++++
+ .../dsi-staging/somc_panel/somc_panel_exts.h  |  1 +
+ .../input/touchscreen/clearpad_incell_core.c  | 21 +++++++++++++++++++
+ 4 files changed, 43 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-sde.dtsi b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-sde.dtsi
+index 6f6b87101e8a..cf1e490be995 100644
+--- a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-sde.dtsi
++++ b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-sde.dtsi
+@@ -17,6 +17,7 @@
+ 	somc,disp-dcdc-en-gpio = <&pmi8998_gpios 10 0>;
+ 	qcom,mdss-dsi-reset-sequence = <0 15>, <1 20>;
+ 	qcom,mdss-dsi-touch-reset-sequence = <1 0>;
++	somc,touch-cycle-first-on;
+ 	qcom,panel-supply-entries = <&dsi_panel_pwr_supply>;
+ 	qcom,panel-vspvsn-supply-entries = <&dsi_panel_vspvsn_pwr_supply>;
+ 	somc,pw-on-rst-seq = "after_power_on";
+diff --git a/drivers/gpu/drm/msm/dsi-staging/somc_panel/dsi_panel_driver.c b/drivers/gpu/drm/msm/dsi-staging/somc_panel/dsi_panel_driver.c
+index f6e789aa6fb0..4b17bf30f218 100644
+--- a/drivers/gpu/drm/msm/dsi-staging/somc_panel/dsi_panel_driver.c
++++ b/drivers/gpu/drm/msm/dsi-staging/somc_panel/dsi_panel_driver.c
+@@ -709,6 +709,23 @@ int dsi_panel_driver_pre_power_on(struct dsi_panel *panel)
+ 
+ 	drm_notifier_call_chain(DRM_EXT_EVENT_BEFORE_BLANK, &event);
+ 
++	/*
++	 * somc_panel_cont_splash_touch_enable() has powered the touch
++	 * controller early. Some controllers stay silent unless they are
++	 * powered up together with the display.
++	 */
++	if (spec_pdata->touch_cycle_first_on) {
++		spec_pdata->touch_cycle_first_on = false;
++		pr_notice("%s: power cycle touch\n", __func__);
++		if (gpio_is_valid(spec_pdata->reset_touch_gpio))
++			gpio_direction_output(spec_pdata->reset_touch_gpio, 0);
++		usleep_range(spec_pdata->touch_reset_off * 1000,
++			     spec_pdata->touch_reset_off * 1000 + 100);
++		dsi_panel_driver_touch_pinctrl_set_state(panel, false);
++		dsi_panel_driver_touch_power(panel, false);
++		msleep(100);
++	}
++
+ 	rc = somc_panel_vreg_ctrl(&panel->power_info, "vddio", true);
+ 	if (rc) {
+ 		pr_err("%s: failed to enable vddio, rc=%d\n", __func__, rc);
+@@ -1064,6 +1081,9 @@ int dsi_panel_driver_parse_dt(struct dsi_panel *panel,
+ 	spec_pdata->on_seq.seq = panel->reset_config.sequence;
+ 	spec_pdata->on_seq.count = panel->reset_config.count;
+ 
++	spec_pdata->touch_cycle_first_on =
++		of_property_read_bool(np, "somc,touch-cycle-first-on");
++
+ 	rst_seq = of_get_property(np, "somc,pw-on-rst-seq", NULL);
+ 	if (!rst_seq) {
+ 		pr_err("%s:failed parse pw-on-rst-seq, rst is set after pon \n", __func__);
+diff --git a/drivers/gpu/drm/msm/dsi-staging/somc_panel/somc_panel_exts.h b/drivers/gpu/drm/msm/dsi-staging/somc_panel/somc_panel_exts.h
+index 1e74709cf3ec..9c7dfd506090 100644
+--- a/drivers/gpu/drm/msm/dsi-staging/somc_panel/somc_panel_exts.h
++++ b/drivers/gpu/drm/msm/dsi-staging/somc_panel/somc_panel_exts.h
+@@ -363,6 +363,7 @@ struct panel_specific_pdata {
+ 	struct dsi_reset_cfg on_seq;
+ 	struct dsi_reset_cfg off_seq;
+ 	bool rst_after_pon;
++	bool touch_cycle_first_on;
+ 	bool rst_b_seq;
+ 	bool oled_disp;
+ 
+diff --git a/drivers/input/touchscreen/clearpad_incell_core.c b/drivers/input/touchscreen/clearpad_incell_core.c
+index e05542c7b6c7..47df034cd6d5 100644
+--- a/drivers/input/touchscreen/clearpad_incell_core.c
++++ b/drivers/input/touchscreen/clearpad_incell_core.c
+@@ -989,6 +989,7 @@ static void clearpad_debug_info(struct clearpad_t *this);
+  * Global variables
+  */
+ static bool first_blank_done = false;
++static bool first_unblank_done = false;
+ 
+ /*
+  * Functions
+@@ -6425,6 +6426,26 @@ static void clearpad_cb_early_unblank_handler(struct clearpad_t *this)
+ 	LOCK(&this->lock);
+ 	this->wakeup.unblank_early_done = true;
+ 
++#ifdef CONFIG_DRM_MSM_DSI_SOMC_PANEL
++	/*
++	 * Post probe has set up the controller long before the first display
++	 * power-on, which cuts its power on this panel. Forget that state, so
++	 * that UNBLANK sets it up again as after any other power-off.
++	 */
++	if (!first_unblank_done && this->chip_id == SYN_CHIP_332U &&
++	    this->dev_active) {
++		LOGI(this, "first unblank, controller will be power cycled\n");
++		clearpad_set_irq(this, false);
++		this->dev_active = false;
++		this->interrupt.count = 0;
++		spin_lock_irqsave(&this->slock, flags);
++		this->dev_busy = false;
++		this->irq_pending = false;
++		spin_unlock_irqrestore(&this->slock, flags);
++	}
++	first_unblank_done = true;
++#endif
++
+ 	if (this->touchctrl.will_powerdown && this->touchctrl.power_user == 0) {
+ 		this->interrupt.count = 0;
+ 		spin_lock_irqsave(&this->slock, flags);

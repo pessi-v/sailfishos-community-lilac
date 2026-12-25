@@ -1,6 +1,6 @@
 # Boot image
 
-`hybris-boot.img` (md5 `85a18848f8f534c5301e20f7125211bb`) is an Android boot image made of:
+`hybris-boot.img` (md5 `66a1c5c1ac9937e173814d290566a692`) is an Android boot image made of:
 
 - the kernel ([`../kernel/`](../kernel/README.md))
 - the Sailfish X modular initrd: an **unmodified** copy of <https://github.com/mer-hybris/hybris-initrd> at commit

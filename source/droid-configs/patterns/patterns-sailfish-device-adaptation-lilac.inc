@@ -114,6 +114,10 @@ Requires: nfcd-binder-plugin
 # ofono-configs-binder, droid-config-lilac already obsoletes it.
 Requires: ofono-binder-plugin
 
+# lilac-call-audio (voice topology switch): set-switch is Python, watch uses dbus-monitor
+Requires: python3-base
+Requires: dbus
+
 # Android's netd does not run (ConnMan owns routing and the firewall); dummy_netd registers the
 # netd binder service that Android components look up.
 Requires: dummy_netd

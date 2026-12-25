@@ -1,0 +1,34 @@
+#!/bin/sh
+# Turns the two dconf keys written by the Night light settings page into the gains file read by the
+# display plugin (patches/hwcomposer-nightlight).
+#
+#   /desktop/lilac/night_light            bool    the switch
+#   /desktop/lilac/night_light_strength   double  0.1 .. 1.0, unset = 0.4
+#
+# The plugin multiplies every frame by the "r g b" in $XDG_RUNTIME_DIR/hwc-nightlight. Full strength is
+# 1 / 0.78 / 0.50; lower strengths move linearly towards 1 / 1 / 1. "1 1 1" means off and costs nothing.
+
+FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hwc-nightlight"
+KEY=/desktop/lilac
+
+sync_gains() {
+    on=$(dconf read $KEY/night_light 2>/dev/null)
+    strength=$(dconf read $KEY/night_light_strength 2>/dev/null)
+    gains=$(awk -v on="$on" -v s="$strength" 'BEGIN {
+        if (s == "") s = 0.4
+        s += 0
+        if (s < 0.1) s = 0.1
+        if (s > 1.0) s = 1.0
+        if (on != "true") { print "1 1 1"; exit }
+        printf "1 %.3f %.3f\n", 1 - 0.22 * s, 1 - 0.50 * s
+    }')
+    # Replaced in one step: the plugin reads the file as soon as the directory changes.
+    echo "$gains" > "$FILE.new" && mv "$FILE.new" "$FILE"
+}
+
+sync_gains
+dconf watch $KEY/ | while read -r line; do
+    case "$line" in
+        $KEY/night_light*) sync_gains ;;
+    esac
+done

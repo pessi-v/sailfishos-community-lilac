@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pessi-v <pessimo@posteo.net>
+Date: Thu, 24 Dec 2026 23:15:20 +0000
+Subject: [PATCH] (lilac) vidc_3x: hold the MMSS SMMU power domain while Venus
+ is on
+
+Venus' SMMU clocks sit in gdsc_bimc_smmu, but the smmu-vdd supply had been
+dropped because probe crashed with it. Venus then worked only while the
+display or the camera kept the domain on. With the screen off, loading the
+firmware failed ("mmss_bimc_smmu_ahb_clk: status stuck at 'off'", "Failed to
+enable clocks: -16"). When that happened while the codec list was read at
+boot, there was no hardware encoder or decoder until the next restart and
+recording a video hung the camera application.
+
+Restore smmu-vdd-supply. The crash came from the driver ignoring a regulator
+that was not registered yet: ask for all supplies before anything is
+allocated and defer the probe if one is missing, and do not power on when
+getting the resources failed.
+---
+ arch/arm64/boot/dts/qcom/msm8998-vidc.dtsi    |  5 +--
+ .../platform/msm/vidc_3x/msm_v4l2_vidc.c      | 39 +++++++++++++++++++
+ .../media/platform/msm/vidc_3x/venus_hfi.c    |  3 +-
+ 3 files changed, 42 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8998-vidc.dtsi b/arch/arm64/boot/dts/qcom/msm8998-vidc.dtsi
+index cd419649a365..b8d6134a96bb 100644
+--- a/arch/arm64/boot/dts/qcom/msm8998-vidc.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8998-vidc.dtsi
+@@ -72,10 +72,7 @@
+ 			<465000000 8490000>; /* imem @ turbo freq 406 Mhz */
+ 
+ 		/* Regulators */
+-		/* lilac: no smmu-vdd-supply. gdsc_bimc_smmu is status="disabled" here as it
+-		 * is on 4.4, and naming an unregistered provider makes this kernel return
+-		 * -EPROBE_DEFER where 4.4 fell back to a dummy. Omitting it gives -ENODEV
+-		 * -> dummy, i.e. exactly the rail Venus has always had on 4.4. */
++		smmu-vdd-supply = <&gdsc_bimc_smmu>;
+ 		venus-supply = <&gdsc_venus>;
+ 		venus-core0-supply = <&gdsc_venus_core0>;
+ 		venus-core1-supply = <&gdsc_venus_core1>;
+diff --git a/drivers/media/platform/msm/vidc_3x/msm_v4l2_vidc.c b/drivers/media/platform/msm/vidc_3x/msm_v4l2_vidc.c
+index e9c36a619564..46174de7fcfc 100644
+--- a/drivers/media/platform/msm/vidc_3x/msm_v4l2_vidc.c
++++ b/drivers/media/platform/msm/vidc_3x/msm_v4l2_vidc.c
+@@ -11,6 +11,7 @@
+  * GNU General Public License for more details.
+  */
+ 
++#include <linux/regulator/consumer.h>
+ #include <linux/debugfs.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/init.h>
+@@ -499,6 +500,40 @@ static u32 msm_vidc_read_efuse_version(struct platform_device *pdev,
+ 	return ret;
+ }
+ 
++/*
++ * The power supplies are switched on during probe. Ask for the ones that are
++ * not registered yet before anything is allocated, and probe again later.
++ */
++static int msm_vidc_check_supplies(struct device *dev)
++{
++	static const char suffix[] = "-supply";
++	struct property *prop;
++
++	for_each_property_of_node(dev->of_node, prop) {
++		int len = strlen(prop->name) - strlen(suffix);
++		struct regulator *reg;
++		char name[32];
++
++		if (len <= 0 || len >= sizeof(name) ||
++				strcmp(prop->name + len, suffix))
++			continue;
++
++		strlcpy(name, prop->name, len + 1);
++		reg = regulator_get(dev, name);
++		if (IS_ERR(reg)) {
++			if (PTR_ERR(reg) == -EPROBE_DEFER) {
++				dev_info(dev, "%s is not ready, probing later\n",
++						name);
++				return -EPROBE_DEFER;
++			}
++			continue;
++		}
++		regulator_put(reg);
++	}
++
++	return 0;
++}
++
+ static int msm_vidc_probe_vidc_device(struct platform_device *pdev)
+ {
+ 	int rc = 0;
+@@ -511,6 +546,10 @@ static int msm_vidc_probe_vidc_device(struct platform_device *pdev)
+ 		return -EINVAL;
+ 	}
+ 
++	rc = msm_vidc_check_supplies(&pdev->dev);
++	if (rc)
++		return rc;
++
+ 	core = kzalloc(sizeof(*core), GFP_KERNEL);
+ 	if (!core) {
+ 		dprintk(VIDC_ERR,
+diff --git a/drivers/media/platform/msm/vidc_3x/venus_hfi.c b/drivers/media/platform/msm/vidc_3x/venus_hfi.c
+index b9cf31288416..02bf169e2e25 100644
+--- a/drivers/media/platform/msm/vidc_3x/venus_hfi.c
++++ b/drivers/media/platform/msm/vidc_3x/venus_hfi.c
+@@ -4733,7 +4733,8 @@ static int venus_hfi_core_early_init(void *device)
+ 
+ 	mutex_lock(&dev->lock);
+ 	rc = __early_init_resources(dev, dev->res);
+-	rc = __venus_early_power_on(device);
++	if (!rc)
++		rc = __venus_early_power_on(device);
+ 	mutex_unlock(&dev->lock);
+ 	return rc;
+ }

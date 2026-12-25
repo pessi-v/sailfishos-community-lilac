@@ -1,0 +1,22 @@
+#!/usr/bin/python3
+# Sets the mixer control "Voice Topology Disable" for both voice sessions.
+# The DSP refuses the calibrated voice topology and the call stays silent; without it there is sound.
+# tinymix cannot write this control: its range reads as -1 because the session id needs 32 bits.
+import fcntl, glob, struct, sys
+
+ELEM_WRITE = 0xC4C85513          # SNDRV_CTL_IOCTL_ELEM_WRITE, 64 bit
+SESSIONS = (0x11C05000, 0x11DC5000)  # VoiceMMode1, VoiceMMode2
+
+done = False
+for path in sorted(glob.glob('/dev/snd/controlC*')):
+    try:
+        with open(path, 'rb+', buffering=0) as ctl:
+            for session in SESSIONS:
+                elem = bytearray(1224)
+                struct.pack_into('IiII44sI', elem, 0, 0, 2, 0, 0, b'Voice Topology Disable', 0)
+                struct.pack_into('qq', elem, 72, 1, session)
+                fcntl.ioctl(ctl, ELEM_WRITE, elem)
+        done = True
+    except OSError:
+        continue
+sys.exit(0 if done else 1)

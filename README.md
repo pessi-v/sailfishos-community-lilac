@@ -1,7 +1,7 @@
 # Sailfish OS for the Sony Xperia XZ1 Compact (lilac, G8441): community image
 
 
-A community port of Sailfish OS 5.2.0.22 for the **Sony Xperia XZ1 Compact, model G8441**, installed to internal storage in the
+A community port of Sailfish OS 5.2.0.23 for the **Sony Xperia XZ1 Compact, model G8441**, installed to internal storage in the
 Sailfish X layout (LVM user data, factory reset, modular boot image). It is not affiliated with or endorsed by Jolla or Sony and comes
 with no warranty. **Flashing erases everything on the phone.** Back up first.
 
@@ -12,7 +12,8 @@ and the included script prepares them (step 3).
 ## What you need
 
 - A **Sony Xperia XZ1 Compact, model G8441**. The Docomo model SO-02K has been reported to work with the changes described in
-  [The Docomo model SO-02K](#the-docomo-model-so-02k). No other model or variant is supported.
+  [The Docomo model SO-02K](#the-docomo-model-so-02k). No other model is supported.
+  The G8441 was made with two different displays; both work from release 1.6 on (with earlier releases the screen of the second one does not work).
 - A computer with `fastboot` (Linux: `android-tools-fastboot`; macOS: `brew install --cask android-platform-tools`), `python3`,
   `unzip`, `gunzip`, and `e2fsprogs` 1.43 or newer (Linux: usually installed; macOS: `brew install e2fsprogs`).
   Windows is untested (the scripts are bash).
@@ -65,7 +66,8 @@ Otherwise the firmware is flashed with [newflasher](https://github.com/munjeni/n
 5. If newflasher stops with a timeout, unplug the cable, enter flash mode again (step 3 of this list) and rerun it:
    one flash-mode session cannot be used twice. Do not pipe its output into `head` or `less`, which can stop it mid-flash.
 6. Insert the SIM card and power on. Stock Android's first boot takes several minutes. Complete the setup wizard
-   (it may ask for one reboot) and check that mobile data works. Stock Android writes the modem's settings on this first
+   and check that mobile data works. Android may say that the phone will be restarted to optimise its settings for the network:
+   this restart should be allowed before the next step. Stock Android writes the modem's settings on this first
    boot, so it should not be skipped. Then power off and continue with step 3.
 
 ## Step 3: Build the Sony `oem` image
@@ -133,6 +135,13 @@ changes. It has not been tested by the maintainer.
 
 Please report issues. Generally things should work, but needs testing.
 
+- The screen may stay in the wrong orientation or not rotate after some starts, because the motion sensors report nothing. Another restart fixes it.
+- A SIM card that is inserted while the phone is running is found only after a restart. SD cards can be changed at any time.
+- Voice calls run without the phone's own voice processing, so the other side may hear an echo when the loudspeaker is used.
+  A call that is started within about 3 seconds after the previous one may be silent. Mobile data pauses during a call.
+- Incoming calls have not been tested.
+- The home screen has crashed once when the camera was closed after a recording. It came back by itself after a few seconds.
+
 ## AirDrop
 
 Since release 1.5, files can be exchanged with Apple devices over AirDrop (tested with an iPhone and a MacBook Air).
@@ -149,7 +158,7 @@ Since release 1.5, files can be exchanged with Apple devices over AirDrop (teste
 ## What is in the images, and licences
 
 - `hybris-boot.img`: Linux kernel 4.14 (GPL-2.0) and the Sailfish X initrd (GPL-2.0).
-- `sailfish.img001`: the Sailfish OS 5.2.0.22 root and home file systems, with the Android hardware-adaptation layer built from AOSP-based sources.
+- `sailfish.img001`: the Sailfish OS 5.2.0.23 root and home file systems, with the Android hardware-adaptation layer built from AOSP-based sources.
   Almost all of it is unmodified software from Jolla's public package repositories (`releases.jolla.com`), including Jolla's closed-source
   packages (the user interface and its apps). Those packages are included as Jolla publishes them and remain under Jolla's terms (shown in
   Settings > About on the phone).
@@ -160,10 +169,10 @@ Since release 1.5, files can be exchanged with Apple devices over AirDrop (teste
 
 ### Source code
 
-**Kernel source:** <https://github.com/pessi-v/android_kernel_sony_msm/tree/lilac-1.5> (complete tree of the release 1.5 kernel; clone with
+**Kernel source:** <https://github.com/pessi-v/android_kernel_sony_msm/tree/lilac-1.6> (complete tree of the release 1.6 kernel; clone with
 `--recurse-submodules`, details in [`source/kernel/`](source/kernel/README.md)).
 
-The source for the GPL and LGPL parts that were built or changed is in [`source/`](source/README.md): the kernel (upstream commit, the 25-file diff and the exact configuration),
+The source for the GPL and LGPL parts that were built or changed is in [`source/`](source/README.md): the kernel (upstream commit, the 32-file diff and the exact configuration),
 the boot image, the device-specific packages, the AirDrop packages and the changes made to the Android and hybris source trees. The source
 of unchanged packages from Jolla is available from Jolla (<https://github.com/sailfishos>, and the source code offer in Settings > About on the phone).
 

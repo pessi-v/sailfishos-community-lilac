@@ -1,19 +1,55 @@
-diff --git a/arch/arm64/boot/dts/qcom/msm8998-vidc.dtsi b/arch/arm64/boot/dts/qcom/msm8998-vidc.dtsi
-index b8d6134a96bb..cd419649a365 100644
---- a/arch/arm64/boot/dts/qcom/msm8998-vidc.dtsi
-+++ b/arch/arm64/boot/dts/qcom/msm8998-vidc.dtsi
-@@ -72,7 +72,10 @@
- 			<465000000 8490000>; /* imem @ turbo freq 406 Mhz */
- 
- 		/* Regulators */
--		smmu-vdd-supply = <&gdsc_bimc_smmu>;
-+		/* lilac: no smmu-vdd-supply. gdsc_bimc_smmu is status="disabled" here as it
-+		 * is on 4.4, and naming an unregistered provider makes this kernel return
-+		 * -EPROBE_DEFER where 4.4 fell back to a dummy. Omitting it gives -ENODEV
-+		 * -> dummy, i.e. exactly the rail Venus has always had on 4.4. */
- 		venus-supply = <&gdsc_venus>;
- 		venus-core0-supply = <&gdsc_venus_core0>;
- 		venus-core1-supply = <&gdsc_venus_core1>;
+diff --git a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-base-sde.dtsi b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-base-sde.dtsi
+index b892f5fda9e9..c02c0b9cb2b9 100644
+--- a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-base-sde.dtsi
++++ b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-base-sde.dtsi
+@@ -62,6 +62,7 @@
+ 				29 01 00 00 00 00 0A CB FC F7 FB 0F 00 00 00 00 00
+ 				39 01 00 00 00 00 05 2A 00 00 02 CF
+ 				39 01 00 00 00 00 05 2B 00 00 04 FF
++				39 01 00 00 00 00 02 35 00
+ 				05 01 00 00 64 00 01 11];
+ 		qcom,mdss-dsi-post-panel-on-command = [
+ 				05 01 00 00 00 00 01 29];
+@@ -174,6 +175,7 @@
+ 								29 01 00 00 00 00 0A CB FC F7 FB 0F 00 00 00 00 00
+ 								39 01 00 00 00 00 05 2A 00 00 02 CF
+ 								39 01 00 00 00 00 05 2B 00 00 04 FF
++								39 01 00 00 00 00 02 35 00
+ 								05 01 00 00 64 00 01 11];
+ 				qcom,mdss-dsi-post-panel-on-command = [
+ 								05 01 00 00 00 00 01 29];
+diff --git a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-sde.dtsi b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-sde.dtsi
+index 6f6b87101e8a..cf1e490be995 100644
+--- a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-sde.dtsi
++++ b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-sde.dtsi
+@@ -17,6 +17,7 @@
+ 	somc,disp-dcdc-en-gpio = <&pmi8998_gpios 10 0>;
+ 	qcom,mdss-dsi-reset-sequence = <0 15>, <1 20>;
+ 	qcom,mdss-dsi-touch-reset-sequence = <1 0>;
++	somc,touch-cycle-first-on;
+ 	qcom,panel-supply-entries = <&dsi_panel_pwr_supply>;
+ 	qcom,panel-vspvsn-supply-entries = <&dsi_panel_vspvsn_pwr_supply>;
+ 	somc,pw-on-rst-seq = "after_power_on";
+diff --git a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac.dtsi b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac.dtsi
+index f66fd1559032..2c7c013b2761 100644
+--- a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac.dtsi
++++ b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac.dtsi
+@@ -62,6 +62,7 @@
+ 				29 01 00 00 00 00 0A CB FC F7 FB 0F 00 00 00 00 00
+ 				39 01 00 00 00 00 05 2A 00 00 02 CF
+ 				39 01 00 00 00 00 05 2B 00 00 04 FF
++				39 01 00 00 00 00 02 35 00
+ 				05 01 00 00 64 00 01 11];
+ 		qcom,mdss-dsi-post-panel-on-command = [
+ 				05 01 00 00 00 00 01 29];
+@@ -176,6 +177,7 @@
+ 								29 01 00 00 00 00 0A CB FC F7 FB 0F 00 00 00 00 00
+ 								39 01 00 00 00 00 05 2A 00 00 02 CF
+ 								39 01 00 00 00 00 05 2B 00 00 04 FF
++								39 01 00 00 00 00 02 35 00
+ 								05 01 00 00 64 00 01 11];
+ 				qcom,mdss-dsi-post-panel-on-command = [
+ 								05 01 00 00 00 00 01 29];
 diff --git a/arch/arm64/boot/dts/qcom/msm8998-yoshino-common.dtsi b/arch/arm64/boot/dts/qcom/msm8998-yoshino-common.dtsi
 index 09daa7b5814f..2e8c3e67564a 100644
 --- a/arch/arm64/boot/dts/qcom/msm8998-yoshino-common.dtsi
@@ -257,6 +293,95 @@ index a87ead3c5c20..5e0cb0f9441d 100644
  		if (!is_power_of_2(val & DRM_MODE_ROTATE_MASK))
  			return -EINVAL;
  		state->rotation = val;
+diff --git a/drivers/gpu/drm/msm/dsi-staging/somc_panel/dsi_panel_driver.c b/drivers/gpu/drm/msm/dsi-staging/somc_panel/dsi_panel_driver.c
+index f6e789aa6fb0..4b17bf30f218 100644
+--- a/drivers/gpu/drm/msm/dsi-staging/somc_panel/dsi_panel_driver.c
++++ b/drivers/gpu/drm/msm/dsi-staging/somc_panel/dsi_panel_driver.c
+@@ -709,6 +709,23 @@ int dsi_panel_driver_pre_power_on(struct dsi_panel *panel)
+ 
+ 	drm_notifier_call_chain(DRM_EXT_EVENT_BEFORE_BLANK, &event);
+ 
++	/*
++	 * somc_panel_cont_splash_touch_enable() has powered the touch
++	 * controller early. Some controllers stay silent unless they are
++	 * powered up together with the display.
++	 */
++	if (spec_pdata->touch_cycle_first_on) {
++		spec_pdata->touch_cycle_first_on = false;
++		pr_notice("%s: power cycle touch\n", __func__);
++		if (gpio_is_valid(spec_pdata->reset_touch_gpio))
++			gpio_direction_output(spec_pdata->reset_touch_gpio, 0);
++		usleep_range(spec_pdata->touch_reset_off * 1000,
++			     spec_pdata->touch_reset_off * 1000 + 100);
++		dsi_panel_driver_touch_pinctrl_set_state(panel, false);
++		dsi_panel_driver_touch_power(panel, false);
++		msleep(100);
++	}
++
+ 	rc = somc_panel_vreg_ctrl(&panel->power_info, "vddio", true);
+ 	if (rc) {
+ 		pr_err("%s: failed to enable vddio, rc=%d\n", __func__, rc);
+@@ -1064,6 +1081,9 @@ int dsi_panel_driver_parse_dt(struct dsi_panel *panel,
+ 	spec_pdata->on_seq.seq = panel->reset_config.sequence;
+ 	spec_pdata->on_seq.count = panel->reset_config.count;
+ 
++	spec_pdata->touch_cycle_first_on =
++		of_property_read_bool(np, "somc,touch-cycle-first-on");
++
+ 	rst_seq = of_get_property(np, "somc,pw-on-rst-seq", NULL);
+ 	if (!rst_seq) {
+ 		pr_err("%s:failed parse pw-on-rst-seq, rst is set after pon \n", __func__);
+diff --git a/drivers/gpu/drm/msm/dsi-staging/somc_panel/somc_panel_exts.h b/drivers/gpu/drm/msm/dsi-staging/somc_panel/somc_panel_exts.h
+index 1e74709cf3ec..9c7dfd506090 100644
+--- a/drivers/gpu/drm/msm/dsi-staging/somc_panel/somc_panel_exts.h
++++ b/drivers/gpu/drm/msm/dsi-staging/somc_panel/somc_panel_exts.h
+@@ -363,6 +363,7 @@ struct panel_specific_pdata {
+ 	struct dsi_reset_cfg on_seq;
+ 	struct dsi_reset_cfg off_seq;
+ 	bool rst_after_pon;
++	bool touch_cycle_first_on;
+ 	bool rst_b_seq;
+ 	bool oled_disp;
+ 
+diff --git a/drivers/input/touchscreen/clearpad_incell_core.c b/drivers/input/touchscreen/clearpad_incell_core.c
+index e05542c7b6c7..47df034cd6d5 100644
+--- a/drivers/input/touchscreen/clearpad_incell_core.c
++++ b/drivers/input/touchscreen/clearpad_incell_core.c
+@@ -989,6 +989,7 @@ static void clearpad_debug_info(struct clearpad_t *this);
+  * Global variables
+  */
+ static bool first_blank_done = false;
++static bool first_unblank_done = false;
+ 
+ /*
+  * Functions
+@@ -6425,6 +6426,26 @@ static void clearpad_cb_early_unblank_handler(struct clearpad_t *this)
+ 	LOCK(&this->lock);
+ 	this->wakeup.unblank_early_done = true;
+ 
++#ifdef CONFIG_DRM_MSM_DSI_SOMC_PANEL
++	/*
++	 * Post probe has set up the controller long before the first display
++	 * power-on, which cuts its power on this panel. Forget that state, so
++	 * that UNBLANK sets it up again as after any other power-off.
++	 */
++	if (!first_unblank_done && this->chip_id == SYN_CHIP_332U &&
++	    this->dev_active) {
++		LOGI(this, "first unblank, controller will be power cycled\n");
++		clearpad_set_irq(this, false);
++		this->dev_active = false;
++		this->interrupt.count = 0;
++		spin_lock_irqsave(&this->slock, flags);
++		this->dev_busy = false;
++		this->irq_pending = false;
++		spin_unlock_irqrestore(&this->slock, flags);
++	}
++	first_unblank_done = true;
++#endif
++
+ 	if (this->touchctrl.will_powerdown && this->touchctrl.power_user == 0) {
+ 		this->interrupt.count = 0;
+ 		spin_lock_irqsave(&this->slock, flags);
 diff --git a/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c b/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c
 index 703df3e6ed1d..16dae115c378 100644
 --- a/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c
@@ -298,6 +423,84 @@ index 703df3e6ed1d..16dae115c378 100644
  	/* Turn off torch triggers */
  	for (i = 0; i < flash_ctrl->torch_num_sources; i++)
  		if (flash_ctrl->torch_trigger[i])
+diff --git a/drivers/media/platform/msm/vidc_3x/msm_v4l2_vidc.c b/drivers/media/platform/msm/vidc_3x/msm_v4l2_vidc.c
+index e9c36a619564..46174de7fcfc 100644
+--- a/drivers/media/platform/msm/vidc_3x/msm_v4l2_vidc.c
++++ b/drivers/media/platform/msm/vidc_3x/msm_v4l2_vidc.c
+@@ -11,6 +11,7 @@
+  * GNU General Public License for more details.
+  */
+ 
++#include <linux/regulator/consumer.h>
+ #include <linux/debugfs.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/init.h>
+@@ -499,6 +500,40 @@ static u32 msm_vidc_read_efuse_version(struct platform_device *pdev,
+ 	return ret;
+ }
+ 
++/*
++ * The power supplies are switched on during probe. Ask for the ones that are
++ * not registered yet before anything is allocated, and probe again later.
++ */
++static int msm_vidc_check_supplies(struct device *dev)
++{
++	static const char suffix[] = "-supply";
++	struct property *prop;
++
++	for_each_property_of_node(dev->of_node, prop) {
++		int len = strlen(prop->name) - strlen(suffix);
++		struct regulator *reg;
++		char name[32];
++
++		if (len <= 0 || len >= sizeof(name) ||
++				strcmp(prop->name + len, suffix))
++			continue;
++
++		strlcpy(name, prop->name, len + 1);
++		reg = regulator_get(dev, name);
++		if (IS_ERR(reg)) {
++			if (PTR_ERR(reg) == -EPROBE_DEFER) {
++				dev_info(dev, "%s is not ready, probing later\n",
++						name);
++				return -EPROBE_DEFER;
++			}
++			continue;
++		}
++		regulator_put(reg);
++	}
++
++	return 0;
++}
++
+ static int msm_vidc_probe_vidc_device(struct platform_device *pdev)
+ {
+ 	int rc = 0;
+@@ -511,6 +546,10 @@ static int msm_vidc_probe_vidc_device(struct platform_device *pdev)
+ 		return -EINVAL;
+ 	}
+ 
++	rc = msm_vidc_check_supplies(&pdev->dev);
++	if (rc)
++		return rc;
++
+ 	core = kzalloc(sizeof(*core), GFP_KERNEL);
+ 	if (!core) {
+ 		dprintk(VIDC_ERR,
+diff --git a/drivers/media/platform/msm/vidc_3x/venus_hfi.c b/drivers/media/platform/msm/vidc_3x/venus_hfi.c
+index b9cf31288416..02bf169e2e25 100644
+--- a/drivers/media/platform/msm/vidc_3x/venus_hfi.c
++++ b/drivers/media/platform/msm/vidc_3x/venus_hfi.c
+@@ -4733,7 +4733,8 @@ static int venus_hfi_core_early_init(void *device)
+ 
+ 	mutex_lock(&dev->lock);
+ 	rc = __early_init_resources(dev, dev->res);
+-	rc = __venus_early_power_on(device);
++	if (!rc)
++		rc = __venus_early_power_on(device);
+ 	mutex_unlock(&dev->lock);
+ 	return rc;
+ }
 diff --git a/drivers/misc/tcs3490.c b/drivers/misc/tcs3490.c
 index ccb2f0f66d4e..e0232554502d 100644
 --- a/drivers/misc/tcs3490.c
@@ -1268,7 +1471,7 @@ index e33da93eb31a..7375e9a8d336 100644
  				err = -EINVAL;
  			break;
 diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/dp/htt/htt_tx.c b/drivers/staging/wlan-qc/qcacld-3.0/core/dp/htt/htt_tx.c
-index e4244c1456..fb30682165 100644
+index e4244c14566e..fb3068216554 100644
 --- a/drivers/staging/wlan-qc/qcacld-3.0/core/dp/htt/htt_tx.c
 +++ b/drivers/staging/wlan-qc/qcacld-3.0/core/dp/htt/htt_tx.c
 @@ -1753,6 +1753,9 @@ htt_tx_desc_init(htt_pdev_handle pdev,
@@ -1282,7 +1485,7 @@ index e4244c1456..fb30682165 100644
  	if (qdf_likely(pdev->cfg.ce_classify_enabled)) {
  		if (qdf_likely(pkt_type == htt_pkt_type_eth2 ||
 diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/dp/txrx/ol_txrx.c b/drivers/staging/wlan-qc/qcacld-3.0/core/dp/txrx/ol_txrx.c
-index 237d004f41..f83f31a628 100644
+index 237d004f418c..f83f31a6285c 100644
 --- a/drivers/staging/wlan-qc/qcacld-3.0/core/dp/txrx/ol_txrx.c
 +++ b/drivers/staging/wlan-qc/qcacld-3.0/core/dp/txrx/ol_txrx.c
 @@ -5721,6 +5721,32 @@ static QDF_STATUS ol_txrx_enqueue_rx_frames(
@@ -1328,7 +1531,7 @@ index 237d004f41..f83f31a628 100644
  
  	qdf_spin_lock_bh(&peer->peer_info_lock);
 diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c b/drivers/staging/wlan-qc/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
-index de483196b2..24cf1004e5 100644
+index de483196b2a4..24cf1004e5f9 100644
 --- a/drivers/staging/wlan-qc/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
 +++ b/drivers/staging/wlan-qc/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
 @@ -30,6 +30,7 @@
@@ -1422,7 +1625,7 @@ index de483196b2..24cf1004e5 100644
  		 (qdf_nbuf_t)skb) != NULL) {
  		QDF_TRACE(QDF_MODULE_ID_HDD_DATA, QDF_TRACE_LEVEL_INFO_HIGH,
 diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/mac/src/pe/lim/lim_process_action_frame.c b/drivers/staging/wlan-qc/qcacld-3.0/core/mac/src/pe/lim/lim_process_action_frame.c
-index 23f7bc291e..38cfa01938 100644
+index 23f7bc291e19..38cfa019389f 100644
 --- a/drivers/staging/wlan-qc/qcacld-3.0/core/mac/src/pe/lim/lim_process_action_frame.c
 +++ b/drivers/staging/wlan-qc/qcacld-3.0/core/mac/src/pe/lim/lim_process_action_frame.c
 @@ -2080,6 +2080,24 @@ void lim_process_action_frame(tpAniSirGlobal mac_ctx,
@@ -1475,7 +1678,7 @@ index 23f7bc291e..38cfa01938 100644
  		pe_warn("Unhandled action frame without session: %x",
  			       action_hdr->category);
 diff --git a/drivers/staging/wlan-qc/qcacld-3.0/core/wma/src/wma_mgmt.c b/drivers/staging/wlan-qc/qcacld-3.0/core/wma/src/wma_mgmt.c
-index 0abe6d9d40..9f35e0715f 100644
+index 0abe6d9d407d..9f35e0715f00 100644
 --- a/drivers/staging/wlan-qc/qcacld-3.0/core/wma/src/wma_mgmt.c
 +++ b/drivers/staging/wlan-qc/qcacld-3.0/core/wma/src/wma_mgmt.c
 @@ -74,6 +74,197 @@

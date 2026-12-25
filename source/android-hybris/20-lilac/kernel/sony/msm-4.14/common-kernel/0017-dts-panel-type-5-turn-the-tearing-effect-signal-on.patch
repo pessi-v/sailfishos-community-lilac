@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pessi-v <pessimo@posteo.net>
+Date: Thu, 24 Dec 2026 18:32:24 +0000
+Subject: [PATCH] (lilac) dts: panel type 5: turn the tearing effect signal on
+
+Some units have panel type 5 (full incell). Its on-command table does not
+contain DCS 0x35 (set_tear_on), so the panel never sends the tearing effect
+signal, the driver reports the panel as dead and resets it over and over: the
+screen blinks and stays dark. Send 35 00 before sleep out, as the tables of the
+other panel types do.
+---
+ arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-base-sde.dtsi | 2 ++
+ arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac.dtsi          | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-base-sde.dtsi b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-base-sde.dtsi
+index b892f5fda9e9..c02c0b9cb2b9 100644
+--- a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-base-sde.dtsi
++++ b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac-base-sde.dtsi
+@@ -62,6 +62,7 @@
+ 				29 01 00 00 00 00 0A CB FC F7 FB 0F 00 00 00 00 00
+ 				39 01 00 00 00 00 05 2A 00 00 02 CF
+ 				39 01 00 00 00 00 05 2B 00 00 04 FF
++				39 01 00 00 00 00 02 35 00
+ 				05 01 00 00 64 00 01 11];
+ 		qcom,mdss-dsi-post-panel-on-command = [
+ 				05 01 00 00 00 00 01 29];
+@@ -174,6 +175,7 @@
+ 								29 01 00 00 00 00 0A CB FC F7 FB 0F 00 00 00 00 00
+ 								39 01 00 00 00 00 05 2A 00 00 02 CF
+ 								39 01 00 00 00 00 05 2B 00 00 04 FF
++								39 01 00 00 00 00 02 35 00
+ 								05 01 00 00 64 00 01 11];
+ 				qcom,mdss-dsi-post-panel-on-command = [
+ 								05 01 00 00 00 00 01 29];
+diff --git a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac.dtsi b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac.dtsi
+index f66fd1559032..2c7c013b2761 100644
+--- a/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac.dtsi
++++ b/arch/arm64/boot/dts/qcom/dsi-panel-somc-lilac.dtsi
+@@ -62,6 +62,7 @@
+ 				29 01 00 00 00 00 0A CB FC F7 FB 0F 00 00 00 00 00
+ 				39 01 00 00 00 00 05 2A 00 00 02 CF
+ 				39 01 00 00 00 00 05 2B 00 00 04 FF
++				39 01 00 00 00 00 02 35 00
+ 				05 01 00 00 64 00 01 11];
+ 		qcom,mdss-dsi-post-panel-on-command = [
+ 				05 01 00 00 00 00 01 29];
+@@ -176,6 +177,7 @@
+ 								29 01 00 00 00 00 0A CB FC F7 FB 0F 00 00 00 00 00
+ 								39 01 00 00 00 00 05 2A 00 00 02 CF
+ 								39 01 00 00 00 00 05 2B 00 00 04 FF
++								39 01 00 00 00 00 02 35 00
+ 								05 01 00 00 64 00 01 11];
+ 				qcom,mdss-dsi-post-panel-on-command = [
+ 								05 01 00 00 00 00 01 29];

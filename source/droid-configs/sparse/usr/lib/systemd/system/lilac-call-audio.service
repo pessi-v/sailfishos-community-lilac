@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep voice calls audible (voice topology switch)
+After=dbus.service droid-hal-init.service
+
+[Service]
+ExecStart=/usr/libexec/lilac-call-audio/watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

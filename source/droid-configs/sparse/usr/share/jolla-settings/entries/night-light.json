@@ -1,0 +1,24 @@
+{
+    "entries": [
+        {
+            "path": "system_settings/look_and_feel/night_light",
+            "title": "Night light",
+            "type": "page",
+            "icon": "image://theme/icon-m-night",
+            "order": 210,
+            "params": {
+                "source": "/usr/share/jolla-settings/pages/night-light/nightlight.qml"
+            }
+        },
+        {
+            "path": "system_settings/look_and_feel/night_light/enable_switch",
+            "type": "custom",
+            "title": "Night light",
+            "icon": "image://theme/icon-m-night",
+            "params": {
+                "source": "/usr/share/jolla-settings/pages/night-light/EnableSwitch.qml",
+                "type": "grid"
+            }
+        }
+    ]
+}
