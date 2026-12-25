@@ -13,7 +13,7 @@ and the included script prepares them (step 3).
 
 - A **Sony Xperia XZ1 Compact, model G8441**. The Docomo model SO-02K has been reported to work with the changes described in
   [The Docomo model SO-02K](#the-docomo-model-so-02k). No other model is supported.
-  The G8441 was made with two different displays; both work from release 1.6 on (with earlier releases the screen of the second one does not work).
+  The G8441 was made with two different displays; two display variants are supported from release 1.6 on (with earlier releases the screen of the second one does not work).
 - A computer with `fastboot` (Linux: `android-tools-fastboot`; macOS: `brew install --cask android-platform-tools`), `python3`,
   `unzip`, `gunzip`, and `e2fsprogs` 1.43 or newer (Linux: usually installed; macOS: `brew install e2fsprogs`).
   Windows is untested (the scripts are bash).
@@ -137,10 +137,8 @@ Please report issues. Generally things should work, but needs testing.
 
 - The screen may stay in the wrong orientation or not rotate after some starts, because the motion sensors report nothing. Another restart fixes it.
 - A SIM card that is inserted while the phone is running is found only after a restart. SD cards can be changed at any time.
-- Voice calls run without the phone's own voice processing, so the other side may hear an echo when the loudspeaker is used.
-  A call that is started within about 3 seconds after the previous one may be silent. Mobile data pauses during a call.
+- A call that is started within about 3 seconds after the previous one may be silent. Mobile data pauses during a call.
 - Incoming calls have not been tested.
-- The home screen has crashed once when the camera was closed after a recording. It came back by itself after a few seconds.
 
 ## AirDrop
 
